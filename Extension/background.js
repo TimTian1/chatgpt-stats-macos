@@ -8,8 +8,10 @@ const CONTINUE = "chatgpt-stats-continue";
 const MAC_POLL = "chatgpt-stats-mac-command";
 const TAB_MATCH = "https://chatgpt.com/*";
 const MIN_REQUEST_SPACING = 1600;
-const SLOW_REQUEST_SPACING = 5500;
+const SLOW_REQUEST_SPACING = 8000;
 const SLOW_WINDOW = 30 * 60 * 1000;
+const RECENT_INTERVAL = 10 * 60 * 1000;
+const TAB_ERRORS = ["NO_TAB", "TAB_UNAVAILABLE"];
 
 let running = false;
 let progress = null;
@@ -38,8 +40,22 @@ async function ensurePoll(settings) {
   }
 }
 
-async function planContinuation(at = Date.now() + 30_000) {
-  await chrome.alarms.create(CONTINUE, { when: Math.max(Date.now() + 30_000, at) });
+async function planContinuation(at = 0) {
+  const when = Math.max(Date.now() + 30_000, at);
+  const alarm = await chrome.alarms.get(CONTINUE);
+  if (!alarm || alarm.scheduledTime < at || alarm.scheduledTime > when) {
+    await chrome.alarms.create(CONTINUE, { when });
+  }
+}
+
+function needsContinuation(status) {
+  return ["running", "paused"].includes(status?.phase) || Boolean(status?.retryAt);
+}
+
+async function recoverContinuation() {
+  if (running) return;
+  const { syncStatus } = await chrome.storage.local.get("syncStatus");
+  if (!running && needsContinuation(syncStatus)) await planContinuation(syncStatus.retryAt);
 }
 
 function uiMaySend(sender) {
@@ -50,7 +66,13 @@ async function historyTab() {
   const tabs = (await chrome.tabs.query({ url: TAB_MATCH })).filter(tab => !tab.discarded && Number.isInteger(tab.id));
   tabs.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
   if (!tabs.length) throw new SyncError("请在 Chrome 中打开并登录 chatgpt.com，保留该标签页。", "NO_TAB");
-  return tabs[0].id;
+  for (const { id } of tabs) {
+    try {
+      const reply = await chrome.tabs.sendMessage(id, { type: "history-ready" }, { frameId: 0 });
+      if (reply?.ready === true) return id;
+    } catch { /* This tab may have been reloaded or discarded. */ }
+  }
+  throw new SyncError("无法连接 ChatGPT 标签页。请刷新该网页后重试。", "TAB_UNAVAILABLE");
 }
 
 async function request(tabId, operation, fields = {}) {
@@ -67,12 +89,14 @@ async function request(tabId, operation, fields = {}) {
   const error = reply?.error;
   if (!error) throw new SyncError("ChatGPT 历史读取没有返回结果。", "TAB_UNAVAILABLE");
   const status = Number.isInteger(error.status) ? `（HTTP ${error.status}）` : "";
-  throw new SyncError(`${error.message}${status}`, error.code, error.retryAfterMs);
+  const stage = error.stage === "session" ? "登录状态" : fields.archived ? "归档列表" :
+    { identity: "登录状态", list: "近期或普通列表", projects: "项目列表", projectList: "项目内列表", detail: "对话详情" }[operation];
+  throw new SyncError(`${stage}：${error.message}${status}`, error.code, error.retryAfterMs);
 }
 
 async function sync(force) {
-  let scope = null;
-  const { syncStatus = {}, slowHistoryUntil = 0 } = await chrome.storage.local.get(["syncStatus", "slowHistoryUntil"]);
+  const { syncStatus = {}, slowHistoryUntil = 0, rateLimitCount = 0 } =
+    await chrome.storage.local.get(["syncStatus", "slowHistoryUntil", "rateLimitCount"]);
   const now = Date.now();
   // Bootstrap slow mode from a rate limit recorded by an older extension.
   requestSpacing = slowHistoryUntil > now || syncStatus.code === "RATE_LIMIT"
@@ -91,29 +115,39 @@ async function sync(force) {
     if (!/^[a-f0-9]{64}$/.test(identity?.scope ?? "")) {
       throw new SyncError("无法确认当前登录账号。", "SCOPE_UNKNOWN");
     }
-    scope = identity.scope;
+    const scope = identity.scope;
     await chrome.storage.local.set({ activeScope: scope });
+    const observed = await db.getState(scope);
+    const recent = !force && Boolean(observed.recentCheckpoint ||
+      (observed.checkpoint && now - (observed.lastRecentAt ?? 0) >= RECENT_INTERVAL));
     const result = await runSlice({
-      db, scope, force,
-      sliceMs: requestSpacing === SLOW_REQUEST_SPACING ? 45_000 : undefined,
+      db, scope, force, recent,
+      sliceMs: recent ? 24_000 : requestSpacing === SLOW_REQUEST_SPACING ? 45_000 : undefined,
       request: (operation, fields) => request(tabId, operation, fields),
       onProgress: value => { progress = { ...value }; }
     });
     if (result.complete) {
       await chrome.alarms.clear(CONTINUE);
-      await chrome.storage.local.set({ syncStatus: { phase: "success", finishedAt: Date.now() } });
+      await chrome.storage.local.set({ rateLimitCount: 0, syncStatus: { phase: "success", finishedAt: Date.now() } });
+      if (recent && observed.checkpoint) {
+        await chrome.storage.local.set({ syncStatus: { phase: "paused", finishedAt: Date.now() } });
+        await planContinuation();
+      }
     } else {
       await chrome.storage.local.set({ syncStatus: { phase: "paused" } });
       await planContinuation();
     }
   } catch (error) {
-    const transient = ["RATE_LIMIT", "NETWORK", "TIMEOUT", "HTTP"].includes(error.code);
+    const rateLimited = error.code === "RATE_LIMIT";
+    const retryCount = Math.min(4, Math.max(0, rateLimitCount) + 1);
+    const transient = ["RATE_LIMIT", "NETWORK", "TIMEOUT", "HTTP", ...TAB_ERRORS].includes(error.code);
+    const minimumDelay = rateLimited ? 180_000 * 2 ** (retryCount - 1) : TAB_ERRORS.includes(error.code) ? 60_000 : 120_000;
     const retryAt = transient ? Date.now() + Math.max(
       Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : 0,
-      error.code === "RATE_LIMIT" ? 180_000 : 120_000
+      minimumDelay
     ) : null;
     await chrome.storage.local.set({
-      ...(error.code === "RATE_LIMIT" ? { slowHistoryUntil: Date.now() + SLOW_WINDOW } : {}),
+      ...(rateLimited ? { slowHistoryUntil: retryAt + SLOW_WINDOW, rateLimitCount: retryCount } : {}),
       ...(["AUTH", "SCOPE_CHANGED", "SCOPE_UNKNOWN"].includes(error.code) ? { activeScope: null } : {}),
       syncStatus: {
         phase: "error", code: error instanceof SyncError ? error.code : "INTERNAL", retryAt, finishedAt: Date.now(),
@@ -183,6 +217,7 @@ async function initialize() {
   if (alarm?.periodInMinutes !== 1) {
     await chrome.alarms.create(MAC_POLL, { delayInMinutes: 0.5, periodInMinutes: 1 });
   }
+  await recoverContinuation();
 }
 
 async function checkMac() {
@@ -212,16 +247,18 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onStartup.addListener(() => {
   initializeQuietly();
   checkMac();
-  chrome.storage.local.get("syncStatus").then(({ syncStatus }) => {
-    if (["running", "paused"].includes(syncStatus?.phase) || syncStatus?.retryAt) {
-      return planContinuation(syncStatus?.retryAt ?? Date.now());
-    }
-  }).catch(() => {});
 });
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === MAC_POLL) checkMac();
+  if (alarm.name === MAC_POLL) {
+    checkMac();
+    recoverContinuation().catch(() => {});
+  }
   if (alarm.name === POLL) options().then(settings => { if (settings.autoSync) start(); }).catch(() => {});
-  if (alarm.name === CONTINUE) start();
+  if (alarm.name === CONTINUE) {
+    chrome.storage.local.get("syncStatus").then(({ syncStatus }) => {
+      if (needsContinuation(syncStatus)) start();
+    }).catch(() => {});
+  }
 });
 chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
 chrome.runtime.onMessage.addListener((message, sender, reply) => {

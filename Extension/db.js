@@ -149,10 +149,11 @@ function checkpointFields(progress, nested = false) {
 
 function stateFields(patch) {
   const result = {};
-  for (const key of ["watermark", "lastSuccessAt", "lastFullAt", "lastMissing"]) {
+  for (const key of ["watermark", "lastSuccessAt", "lastRecentAt", "lastFullAt", "lastMissing"]) {
     if (patch[key] !== undefined) result[key] = timestamp(patch[key]);
   }
   if (patch.checkpoint !== undefined) result.checkpoint = checkpointFields(patch.checkpoint);
+  if (patch.recentCheckpoint !== undefined) result.recentCheckpoint = checkpointFields(patch.recentCheckpoint, true);
   if (patch.lastCoverage !== undefined) {
     const { normal, archived, projects } = patch.lastCoverage;
     result.lastCoverage = {

@@ -38,13 +38,19 @@ function shouldBypass(checkpoint, known, timestamp) {
   return !known.missing && timestamp !== null && checkpoint.kind !== "rescan";
 }
 
-export async function runSlice({ db, request, scope, force = false, now = Date.now, sliceMs = WORK_SLICE, onProgress = () => {} }) {
+export async function runSlice({ db, request, scope, force = false, recent = false, now = Date.now, sliceMs = WORK_SLICE, onProgress = () => {} }) {
   const state = await db.getState(scope);
   const beginning = now();
   let coverage = { normal: false, archived: "unverified", projects: "unverified" };
-  let checkpoint = !force ? state.checkpoint : null;
+  const checkpointKey = recent ? "recentCheckpoint" : "checkpoint";
+  let checkpoint = !force ? state[checkpointKey] : null;
+  const track = cursor => recent ? { recentCheckpoint: cursor } : { checkpoint: cursor, lastCoverage: coverage };
   if (checkpoint) coverage = { ...coverage, ...state.lastCoverage };
-  if (!checkpoint) {
+  if (!checkpoint && recent) {
+    const since = (state.lastRecentAt ?? state.watermark ?? beginning) - UPDATE_LOOKBACK;
+    checkpoint = nextScan("incremental", since, beginning);
+    await db.setState(scope, track(checkpoint));
+  } else if (!checkpoint) {
     const previousProjectCoverage = state.lastCoverage?.projects;
     const due = !state.lastFullAt || !previousProjectCoverage ||
       beginning - state.lastFullAt >= FULL_RESCAN_INTERVAL;
@@ -56,6 +62,11 @@ export async function runSlice({ db, request, scope, force = false, now = Date.n
 
   async function finish() {
     const at = now();
+    if (recent) {
+      // Keep a start-time watermark so messages arriving mid-scan stay eligible.
+      await db.setState(scope, { recentCheckpoint: null, lastRecentAt: checkpoint.startedAt, lastSuccessAt: at });
+      return { complete: true, missing: checkpoint.missing };
+    }
     const full = checkpoint.kind !== "incremental";
     const missing = (checkpoint.priorMissing ?? 0) + checkpoint.missing;
     await db.setState(scope, {
@@ -100,7 +111,7 @@ export async function runSlice({ db, request, scope, force = false, now = Date.n
   let pages = 0;
   while (pages < PAGE_LIMIT) {
     pages++;
-    if (!checkpoint.project && !checkpoint.archived && checkpoint.offset > 0 &&
+    if (!recent && !checkpoint.project && !checkpoint.archived && checkpoint.offset > 0 &&
         coverage.projects === "unverified") {
       // Once recent chats have been sampled, scan projects before deep global history.
       // The exact global checkpoint is resumed after the separate project pass.
@@ -177,7 +188,9 @@ export async function runSlice({ db, request, scope, force = false, now = Date.n
       if (timestamp === null || timestamp >= checkpoint.since) entirelyOld = false;
       const done = pageDone.get(item.id);
       const known = await db.getConversation(scope, item.id);
-      if ((!done || done.updatedAt !== timestamp) && !shouldBypass(checkpoint, known, timestamp)) {
+      const inWindow = !recent || timestamp === null || timestamp >= checkpoint.since;
+      const needsDetail = inWindow && (!done || done.updatedAt !== timestamp) && !shouldBypass(checkpoint, known, timestamp);
+      if (needsDetail) {
         let records = [];
         let missing = false;
         try {
@@ -191,11 +204,14 @@ export async function runSlice({ db, request, scope, force = false, now = Date.n
         const resume = { ...checkpoint, total: page.total,
           pageDone: [...pageDone.values()].filter(entry => liveIds.has(entry.id)) };
         await db.commitPage(scope, records, [{ id: item.id, updatedAt: timestamp, checkedAt: now(), missing }],
-          { checkpoint: resume, lastCoverage: coverage });
+          track(resume));
       }
       processedOnPage++;
       onProgress({ ...checkpoint, total: page.total, processed: checkpoint.processed + processedOnPage });
-      if (now() - beginning >= sliceMs && processedOnPage < page.items.length) {
+      // A slow listing can exhaust the slice before the first item. Replaying
+      // its cached prefix does not advance the checkpoint, so only pause here
+      // after a new detail has been committed. A fully cached page advances below.
+      if (needsDetail && now() - beginning >= sliceMs && processedOnPage < page.items.length) {
         return { complete: false };
       }
     }
@@ -214,13 +230,14 @@ export async function runSlice({ db, request, scope, force = false, now = Date.n
       if (!page.hasMore) project.queue.shift();
       await db.setState(scope, { checkpoint, lastCoverage: coverage });
     } else if (!page.hasMore || entirelyOld) {
+      if (recent) return finish();
       const complete = await advance();
       if (complete) return complete;
     } else {
       // Overlap pages because ordering can shift when messages arrive during a scan.
       const advanceBy = Math.max(1, page.items.length - OVERLAP);
       checkpoint.offset += advanceBy;
-      await db.setState(scope, { checkpoint, lastCoverage: coverage });
+      await db.setState(scope, track(checkpoint));
     }
     onProgress(checkpoint);
     if (now() - beginning >= sliceMs) break;

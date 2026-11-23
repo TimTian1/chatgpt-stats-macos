@@ -74,7 +74,13 @@
   }
 
   async function sessionIdentity(expectedScope) {
-    const session = await readJson("/api/auth/session");
+    let session;
+    try {
+      session = await readJson("/api/auth/session");
+    } catch (error) {
+      if (error instanceof HistoryError) error.stage = "session";
+      throw error;
+    }
     const token = session?.accessToken;
     if (typeof token !== "string" || !token || session.error || session.workspaceTokenExchangeError) {
       throw new HistoryError("AUTH", "请在此标签页登录 ChatGPT 并选择工作区。");
@@ -229,10 +235,16 @@
   }
 
   chrome.runtime.onMessage.addListener((request, sender, reply) => {
-    if (sender.id !== chrome.runtime.id || request?.type !== "history") return false;
+    if (sender.id !== chrome.runtime.id) return false;
+    if (request?.type === "history-ready") {
+      reply({ready: true});
+      return false;
+    }
+    if (request?.type !== "history") return false;
     handle(request).then(data => reply({ok: true, data}), error => {
       const safe = error instanceof HistoryError ? error : new HistoryError("INTERNAL", "读取历史时发生错误。");
-      reply({ok: false, error: {code: safe.code, message: safe.message, status: safe.status, retryAfterMs: safe.retryAfterMs}});
+      reply({ok: false, error: {code: safe.code, message: safe.message, status: safe.status,
+        retryAfterMs: safe.retryAfterMs, stage: safe.stage ?? null}});
     });
     return true;
   });

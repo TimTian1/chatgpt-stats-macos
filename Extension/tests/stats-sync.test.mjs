@@ -251,3 +251,99 @@ test("the project pass resumes the exact paused global page without losing earli
   assert.deepEqual(hits, [["projects",null],["projectList","project-a"],["projectList","project-a"],
     ["detail","project-thread"],["list",20],["list",0]]);
 });
+
+test("slow list pages can resume past a cached prefix in both global and project history", async () => {
+  for (const slowSource of ["list", "projectList"]) {
+    const db = memoryDb();
+    const scope = "f".repeat(64);
+    const items = ["a", "b", "c"].map(id => ({id, update_time: stamp}));
+    const fetched = [];
+    let clock = stamp;
+    const request = async (type, args) => {
+      if (type === "projects") return {items: slowSource === "projectList" ? [{id:"project"}] : [], cursor:null};
+      if (type === "list" && (slowSource !== "list" || args.archived)) return {items:[],hasMore:false};
+      if (type === slowSource) {
+        clock += 25_000;
+        return type === "list" ? {items,hasMore:false} : {items,cursor:null};
+      }
+      assert.equal(type, "detail");
+      fetched.push(args.id);
+      return {id:args.id,mapping:{q:node("user","msg-" + args.id,null)}};
+    };
+    let result;
+    for (let slices = 0; slices < 8 && !result?.complete; slices++) {
+      result = await runSlice({db, scope, request, now: () => clock, sliceMs:24_000});
+    }
+    assert.equal(result.complete, true, slowSource + " never finished");
+    assert.deepEqual(fetched, ["a", "b", "c"]);
+    assert.equal(db.messages.size, 3);
+  }
+});
+
+test("recent history resumes after a 429 without changing the deep project checkpoint or coverage", async () => {
+  const db = memoryDb(), scope = "1".repeat(64);
+  const deep = {kind:"full", offset:382, project:{queue:["project"],catalogDone:true}, pageDone:[]};
+  const initial = {checkpoint:deep, lastCoverage:{normal:false,archived:"unverified",projects:"partial"},
+    watermark:stamp-5*86400000,lastFullAt:stamp-8*86400000,lastRecentAt:stamp-60000,lastMissing:2};
+  await db.setState(scope, initial);
+  const items = [{id:"one",update_time:stamp},{id:"two",update_time:stamp-30000},{id:"old",update_time:stamp-4*86400000}];
+  let interrupted = true;
+  let clock = stamp;
+  const calls = [];
+  const request = async (type,args) => {
+    if (type === "list") { assert.equal(args.archived,false); return {items,hasMore:false,total:3}; }
+    assert.equal(type,"detail");
+    calls.push(args.id);
+    if (args.id === "two" && interrupted) throw new SyncError("wait","RATE_LIMIT",5000);
+    return {id:args.id,mapping:{q:node("user","message-" + args.id,null)}};
+  };
+  const input = {recent:true,db,scope,request,now:()=>clock};
+  await assert.rejects(runSlice(input), error=>error.code==="RATE_LIMIT");
+  const paused = await db.getState();
+  assert.deepEqual(paused.checkpoint,deep);
+  assert.deepEqual(paused.lastCoverage,initial.lastCoverage);
+  assert.equal(paused.recentCheckpoint.since,initial.lastRecentAt-48*3600000);
+  assert.deepEqual(paused.recentCheckpoint.pageDone.map(item=>item.id),["one"]);
+  assert.equal(paused.lastSuccessAt,undefined);
+  interrupted = false;
+  clock += 10000;
+  assert.equal((await runSlice(input)).complete,true);
+  const final = await db.getState();
+  assert.equal(final.recentCheckpoint,null);
+  assert.equal(final.lastRecentAt,stamp);
+  assert.equal(final.lastSuccessAt,clock);
+  for (const key of ["checkpoint","lastCoverage","watermark","lastFullAt","lastMissing"]) {
+    assert.deepEqual(final[key],initial[key]);
+  }
+  assert.deepEqual(calls,["one","two","two"]);
+  assert.equal(db.messages.size,2);
+});
+
+test("multi-page recent history skips projects and archives and reuses rows in the next deep scan", async () => {
+  const db = memoryDb(), scope = "2".repeat(64);
+  const chats = Array.from({length:31},(_,i)=>({id:"recent-" + i,update_time:stamp-i*1000}));
+  let isRecent = true;
+  const offsets = [], details = [];
+  const request = async (type,args) => {
+    if (type === "list") {
+      if (isRecent) {assert.equal(args.archived,false); offsets.push(args.offset);}
+      const rows = args.archived ? [] : chats;
+      return {items:rows.slice(args.offset,args.offset+args.limit),total:rows.length,hasMore:rows.length>args.offset+args.limit};
+    }
+    if (!isRecent && type === "projects") return {items:[],cursor:null};
+    assert.equal(type,"detail");
+    details.push(args.id);
+    return {id:args.id,mapping:{q:node("user","message-"+args.id,null)}};
+  };
+  const input = {db,scope,request,now:()=>stamp};
+  assert.equal((await runSlice({...input,recent:true})).complete,true);
+  assert.deepEqual(offsets,[0,20]);
+  const first = await db.getState();
+  assert.equal(first.lastFullAt,undefined);
+  assert.equal(first.watermark,undefined);
+  assert.equal(first.lastCoverage,undefined);
+  isRecent = false;
+  assert.equal((await runSlice(input)).complete,true);
+  assert.equal(details.length,31);
+  assert.equal(db.messages.size,31);
+});
