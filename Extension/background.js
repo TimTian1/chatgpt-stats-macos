@@ -41,9 +41,10 @@ async function ensurePoll(settings) {
 }
 
 async function planContinuation(at = 0) {
-  const when = Math.max(Date.now() + 30_000, at);
+  const now = Date.now();
+  const when = Math.max(now + 30_000, at);
   const alarm = await chrome.alarms.get(CONTINUE);
-  if (!alarm || alarm.scheduledTime < at || alarm.scheduledTime > when) {
+  if (!alarm || alarm.scheduledTime <= now || alarm.scheduledTime < at || alarm.scheduledTime > when) {
     await chrome.alarms.create(CONTINUE, { when });
   }
 }
@@ -119,22 +120,21 @@ async function sync(force) {
     await chrome.storage.local.set({ activeScope: scope });
     const observed = await db.getState(scope);
     const recent = !force && Boolean(observed.recentCheckpoint ||
-      (observed.checkpoint && now - (observed.lastRecentAt ?? 0) >= RECENT_INTERVAL));
+      (observed.checkpoint && now - (observed.lastSuccessAt ?? 0) >= RECENT_INTERVAL));
     const result = await runSlice({
       db, scope, force, recent,
       sliceMs: recent ? 24_000 : requestSpacing === SLOW_REQUEST_SPACING ? 45_000 : undefined,
       request: (operation, fields) => request(tabId, operation, fields),
       onProgress: value => { progress = { ...value }; }
     });
-    if (result.complete) {
+    if (result.complete && !(recent && observed.checkpoint)) {
       await chrome.alarms.clear(CONTINUE);
       await chrome.storage.local.set({ rateLimitCount: 0, syncStatus: { phase: "success", finishedAt: Date.now() } });
-      if (recent && observed.checkpoint) {
-        await chrome.storage.local.set({ syncStatus: { phase: "paused", finishedAt: Date.now() } });
-        await planContinuation();
-      }
     } else {
-      await chrome.storage.local.set({ syncStatus: { phase: "paused" } });
+      await chrome.storage.local.set({
+        ...(result.complete ? { rateLimitCount: 0 } : {}),
+        syncStatus: { phase: "paused", finishedAt: Date.now() }
+      });
       await planContinuation();
     }
   } catch (error) {

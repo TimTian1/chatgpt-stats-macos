@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ChatGPT 消息统计 · Mac 配套扩展",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "minimum_chrome_version": "120",
   "description": "同步当前 ChatGPT 网页账号的对话历史，在本机统计你发送的消息。",
   "permissions": [

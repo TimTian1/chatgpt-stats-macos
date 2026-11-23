@@ -122,7 +122,9 @@ export async function runSlice({ db, request, scope, force = false, recent = fal
     const project = checkpoint.project;
     let page;
     try {
-      if (!project) {
+      if (recent && checkpoint.recentPage) {
+        page = checkpoint.recentPage;
+      } else if (!project) {
         page = await request("list", { offset: checkpoint.offset, limit: PAGE_SIZE, archived: checkpoint.archived, scope });
       } else if (!project.queue.length) {
         if (project.catalogDone) {
@@ -177,6 +179,12 @@ export async function runSlice({ db, request, scope, force = false, recent = fal
         (!project && page.hasMore && page.items.length === 0) || page.items.some(item => !validId(item?.id))) {
       throw new SyncError("对话列表格式无法识别。", "SCHEMA");
     }
+    if (recent && !checkpoint.recentPage) {
+      // Keep one page stable across slices and 429s. Changes made while we drain it
+      // are eligible again in the next scan, whose watermark is this scan's start.
+      checkpoint = { ...checkpoint, recentPage: page };
+      await db.setState(scope, track(checkpoint));
+    }
 
     if (checkpoint.archived && page.archiveConfirmed) coverage.archived = "included";
     let entirelyOld = checkpoint.since !== null && page.items.length > 0;
@@ -189,7 +197,8 @@ export async function runSlice({ db, request, scope, force = false, recent = fal
       const done = pageDone.get(item.id);
       const known = await db.getConversation(scope, item.id);
       const inWindow = !recent || timestamp === null || timestamp >= checkpoint.since;
-      const needsDetail = inWindow && (!done || done.updatedAt !== timestamp) && !shouldBypass(checkpoint, known, timestamp);
+      const handled = done && (recent || done.updatedAt === timestamp);
+      const needsDetail = inWindow && !handled && !shouldBypass(checkpoint, known, timestamp);
       if (needsDetail) {
         let records = [];
         let missing = false;
@@ -217,6 +226,7 @@ export async function runSlice({ db, request, scope, force = false, recent = fal
     }
 
     const missingOnPage = page.items.reduce((n, item) => n + Number(pageDone.get(item.id)?.missing === true), 0);
+    delete checkpoint.recentPage;
     checkpoint = {
       ...checkpoint, total: page.total, pageDone: [],
       processed: checkpoint.processed + Math.max(0, processedOnPage - Math.min(checkpoint.offset, OVERLAP)),

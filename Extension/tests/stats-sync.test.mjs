@@ -347,3 +347,66 @@ test("multi-page recent history skips projects and archives and reuses rows in t
   assert.equal(details.length,31);
   assert.equal(db.messages.size,31);
 });
+
+test("a slow recent page drains once across a 429 and picks up mid-scan edits on the next pass", async () => {
+  const db = memoryDb();
+  const scope = "3".repeat(64);
+  let clock = stamp;
+  let hotUpdated = stamp;
+  let lists = 0;
+  let rateLimit = true;
+  const details = [];
+  const request = async (type, args) => {
+    if (type === "list") {
+      lists++;
+      clock += 17_000;
+      return { items: [{ id: "hot", update_time: hotUpdated }, { id: "second", update_time: stamp }],
+        hasMore: false, total: 2 };
+    }
+    assert.equal(type, "detail");
+    details.push(args.id);
+    clock += 9000;
+    if (args.id === "second" && rateLimit) throw new SyncError("Wait", "RATE_LIMIT", 60_000);
+    const id = args.id === "hot" ? "hot-" + hotUpdated : "second-msg";
+    return { id: args.id, mapping: { n: node("user", id, null) } };
+  };
+  const inputs = { db, scope, request, recent: true, now: () => clock, sliceMs: 24_000 };
+  assert.equal((await runSlice(inputs)).complete, false);
+  hotUpdated = clock;
+  await assert.rejects(runSlice(inputs), error => error.code === "RATE_LIMIT");
+  assert.deepEqual(details, ["hot", "second"]);
+  rateLimit = false;
+  clock += 60_000;
+  assert.equal((await runSlice(inputs)).complete, true);
+  assert.equal(lists, 1);
+  assert.deepEqual(details, ["hot", "second", "second"]);
+  assert.equal((await db.getState()).recentCheckpoint, null);
+  assert.equal((await db.getState()).lastRecentAt, stamp);
+
+  assert.equal((await runSlice({ ...inputs, sliceMs: 90_000 })).complete, true);
+  assert.equal(lists, 2);
+  assert.deepEqual(details, ["hot", "second", "second", "hot"]);
+  assert.equal(db.messages.size, 3);
+});
+
+test("a 429 on the first recent detail preserves its listing and safe mode evidence for retry", async () => {
+  const db = memoryDb();
+  const scope = "4".repeat(64);
+  let blocked = true;
+  let lists = 0;
+  const request = async (type, args) => {
+    if (type === "list") {
+      lists++;
+      return { items: [{ id: "chat", update_time: stamp, metadata: { conversation_mode: "work" } }], hasMore: false };
+    }
+    assert.equal(type, "detail");
+    if (blocked) throw new SyncError("Wait", "RATE_LIMIT");
+    return { id: args.id, mapping: { n: node("user", "message", null) } };
+  };
+  const inputs = { db, scope, request, recent: true, now: () => stamp };
+  await assert.rejects(runSlice(inputs), error => error.code === "RATE_LIMIT");
+  blocked = false;
+  assert.equal((await runSlice(inputs)).complete, true);
+  assert.equal(lists, 1);
+  assert.equal(db.messages.get("message").mode, "Work");
+});

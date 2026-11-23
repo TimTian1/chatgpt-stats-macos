@@ -56,7 +56,7 @@ test("an update preserves Retry-After and refreshes recent chats before resuming
     alarms: { onAlarm: alarm, get: async name => alarms.get(name), clear: async name => alarms.delete(name),
       create: async (name, spec) => {
         if (name === continuation) continuationTimes.push(spec.when);
-        alarms.set(name, spec);
+        alarms.set(name, { ...spec, scheduledTime: spec.when });
       } },
     runtime: { onInstalled, onStartup: event(), onMessage: event(), id: "test",
       getURL: file => "chrome-extension://test/" + file },
@@ -88,6 +88,7 @@ test("an update preserves Retry-After and refreshes recent chats before resuming
   assert.deepEqual(db.state.checkpoint, checkpoint);
 
   now = alarms.get(continuation).when;
+  alarms.delete(continuation);
   alarm.fire({ name: continuation });
   await settle();
   assert.deepEqual(operations.map(op => op.operation), ["identity", "list"]);

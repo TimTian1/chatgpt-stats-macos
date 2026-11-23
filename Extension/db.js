@@ -1,4 +1,4 @@
-import { UNKNOWN, validId } from "./stats.js";
+import { asMilliseconds, MODE_FIELDS, UNKNOWN, validId } from "./stats.js";
 
 const DATABASE = "chatgpt-message-stats";
 const CACHE_TABLES = ["messages", "conversations", "states"];
@@ -106,7 +106,29 @@ function publicMessage(row) {
   return { id, conversationId, createdAt, mode, model };
 }
 
-function checkpointFields(progress, nested = false) {
+function modeFields(source) {
+  const result = {};
+  for (const field of MODE_FIELDS) {
+    const value = source?.[field];
+    if (typeof value === "string" && /^(chat|work)$/i.test(value)) result[field] = value;
+  }
+  if (["tpp", "flora"].includes(source?.conversation_origin)) result.conversation_origin = source.conversation_origin;
+  return result;
+}
+
+function recentPageFields(page) {
+  if (!Array.isArray(page?.items) || page.items.length > 25 || typeof page.hasMore !== "boolean" ||
+      (page.hasMore && page.items.length === 0)) throw new TypeError("Invalid recent list page");
+  const items = page.items.map(item => {
+    if (!validId(item?.id)) throw new TypeError("Invalid conversation identifier");
+    const ms = asMilliseconds(item.update_time) ?? asMilliseconds(item.create_time);
+    return { id: item.id, update_time: ms === null ? null : new Date(ms).toISOString(),
+      ...modeFields(item), metadata: modeFields(item.metadata) };
+  });
+  return { items, hasMore: page.hasMore, total: timestamp(page.total) };
+}
+
+function checkpointFields(progress, location = "main") {
   if (progress === null) return null;
   if (!["full", "incremental", "rescan"].includes(progress?.kind)) throw new TypeError("Invalid scan kind");
   const checkpoint = { kind: progress.kind, archived: progress.archived === true };
@@ -120,7 +142,7 @@ function checkpointFields(progress, nested = false) {
     });
   }
   if (progress.project !== undefined) {
-    if (nested) throw new TypeError("Unexpected nested project scan");
+    if (location !== "main") throw new TypeError("Unexpected nested project scan");
     const project = progress.project;
     const cursor = value => {
       if (value === null) return null;
@@ -139,10 +161,14 @@ function checkpointFields(progress, nested = false) {
     };
   }
   if (progress.resumeGlobal !== undefined) {
-    if (nested || !checkpoint.project || progress.resumeGlobal?.archived || !progress.resumeGlobal) {
+    if (location !== "main" || !checkpoint.project || progress.resumeGlobal?.archived || !progress.resumeGlobal) {
       throw new TypeError("Invalid suspended global checkpoint");
     }
-    checkpoint.resumeGlobal = checkpointFields(progress.resumeGlobal, true);
+    checkpoint.resumeGlobal = checkpointFields(progress.resumeGlobal, "suspended");
+  }
+  if (progress.recentPage !== undefined) {
+    if (location !== "recent") throw new TypeError("Unexpected recent list page");
+    checkpoint.recentPage = recentPageFields(progress.recentPage);
   }
   return checkpoint;
 }
@@ -153,7 +179,7 @@ function stateFields(patch) {
     if (patch[key] !== undefined) result[key] = timestamp(patch[key]);
   }
   if (patch.checkpoint !== undefined) result.checkpoint = checkpointFields(patch.checkpoint);
-  if (patch.recentCheckpoint !== undefined) result.recentCheckpoint = checkpointFields(patch.recentCheckpoint, true);
+  if (patch.recentCheckpoint !== undefined) result.recentCheckpoint = checkpointFields(patch.recentCheckpoint, "recent");
   if (patch.lastCoverage !== undefined) {
     const { normal, archived, projects } = patch.lastCoverage;
     result.lastCoverage = {
