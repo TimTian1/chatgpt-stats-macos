@@ -1,0 +1,253 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { asMilliseconds, extractMessages, lastDays, summarize, csvExport } from "../stats.js";
+import { runSlice, SyncError } from "../sync.js";
+
+const stamp = Date.UTC(2026, 10, 22, 8);
+const start = new Date(2026, 10, 22, 21);
+
+function node(role, id, parent, create_time = stamp / 1000, metadata = {}, recipient = "all") {
+  return { parent, message: { id, author: { role }, create_time, metadata, recipient, content: { parts: ["private synthetic text"] } } };
+}
+
+test("counts all retained user branches by message id, not replies or tool nodes", () => {
+  const mapping = {
+    root: node("system", "system", null),
+    initial: node("user", "user-original", "root"),
+    original: node("assistant", "assistant-1", "initial", stamp, { model_slug: "model-a" }),
+    regenerated: node("assistant", "assistant-2", "initial", stamp, { model_slug: "model-b" }),
+    edit: node("user", "user-edited", "root", stamp + 5000),
+    tool: node("tool", "tool-output", "edit"),
+    hiddenReply: node("assistant", "assistant-hidden", "tool", stamp, { model_slug: "other" }, "python"),
+    reply: node("assistant", "assistant-3", "tool", stamp, { model_slug: "model-a" }),
+    invalid: node("user", null, "reply"),
+    synthetic: node("user", "user-synthetic", "reply", stamp, { is_user_system_message: true }),
+    context: { parent: "root", message: { id: "custom-instructions", author: { role: "user" },
+      content: { content_type: "user_editable_context" }, create_time: stamp } },
+    duplicate: node("user", "user-edited", "root", stamp + 5000)
+  };
+  const rows = extractMessages({ id: "conversation", mapping, current_node: "reply" });
+  assert.deepEqual(rows.map(row => row.id), ["user-original", "user-edited"]);
+  assert.equal(rows[0].model, "Unknown");
+  assert.equal(rows[0].modelConflict, true);
+  assert.equal(rows[1].model, "model-a");
+  assert.equal(rows[1].createdAt, stamp + 5000);
+  assert.equal(rows[1].mode, "Unknown");
+  assert.ok(!JSON.stringify(rows).includes("private synthetic text"));
+});
+
+test("requires explicit product evidence and actual model metadata; handles conflicting evidence", () => {
+  const user = node("user", "msg", null, null, { model_slug: "user-selection" });
+  const assistant = node("assistant", "reply", "user", stamp, { default_model_slug: "default-selection" });
+  const detail = { id: "chat", mapping: { user, assistant } };
+  assert.deepEqual(extractMessages(detail)[0], {
+    id: "msg", conversationId: "chat", createdAt: null, mode: "Unknown", model: "Unknown",
+    modeConflict: false, modelConflict: false
+  });
+  assert.equal(extractMessages(detail, { id: "chat", conversation_origin: "tpp" })[0].mode, "Work");
+  assert.equal(extractMessages({ ...detail, conversation_origin: "flora" })[0].mode, "Work");
+  const conflict = extractMessages({ ...detail, conversation_origin: "tpp" }, { id: "chat", chatgpt_mode: "Chat" })[0];
+  assert.equal(conflict.mode, "Unknown");
+  assert.equal(conflict.modeConflict, true);
+});
+
+test("uses local calendar boundaries, with undated messages counted only in lifetime", () => {
+  const days = lastDays(30, start);
+  const row = (id, day, hour = 12) => ({ id, conversationId: "conv", createdAt: day == null ? null :
+    new Date(day[0],day[1],day[2],hour).getTime(), mode: "Chat", model: "model-a" });
+  const records = [
+    row("today", [2026, 10, 22], 0), row("yesterday", [2026, 10, 21], 23),
+    row("week", [2026, 10, 16]), row("outside-week", [2026, 10, 15]),
+    row("month", [2026, 9, 24]), row("outside-month", [2026, 9, 23]), row("absent", null)
+  ];
+  const summary = summarize(records, start);
+  assert.equal(days[0], "2026-10-24");
+  assert.deepEqual([summary.today, summary.yesterday, summary.last7, summary.last30, summary.all, summary.undated],
+    [1, 1, 3, 5, 7, 1]);
+  assert.equal(asMilliseconds(String(stamp / 1000)), stamp);
+  assert.equal(asMilliseconds("2026-11-22T16:00:00+08:00"), stamp);
+  for (const input of [null, undefined, "", false, 0, "0", "2026-11-22", "broken"]) assert.equal(asMilliseconds(input), null);
+  const exported = csvExport([...records, { ...records[0], id: "=formula" }]);
+  assert.ok(exported.includes('"\'=formula"'));
+  assert.ok(exported.includes('"2026-11-22"'));
+});
+
+function memoryDb() {
+  const messages = new Map();
+  const conversations = new Map();
+  let state = {};
+  return {
+    messages, conversations, getState: async () => structuredClone(state),
+    setState: async (_, patch) => { state = { ...state, ...structuredClone(patch) }; },
+    getConversation: async (_, id) => conversations.get(id) ?? null,
+    async commitPage(scope, records, checks, patch) {
+      for (const row of records) messages.set(row.id, row);
+      for (const entry of checks) conversations.set(entry.id, entry);
+      await this.setState(scope, patch);
+    }
+  };
+}
+
+test("paginates, backfills regular and archived history, and reruns without duplicate counts", async () => {
+  const db = memoryDb();
+  const scope = "a".repeat(64);
+  const normal = Array.from({ length: 57 }, (_, i) => ({ id: "chat-" + i, update_time: stamp - i * 1000 }));
+  const archived = [{ id: "archived", update_time: stamp, conversation_origin: "tpp" }];
+  let calls = 0;
+  let now = stamp + 100;
+  const request = async (type, args) => {
+    if (type === "projects") return { items: [], cursor: null };
+    if (type === "list") {
+      const list = args.archived ? archived : normal;
+      return { items: list.slice(args.offset, args.offset + args.limit),
+        hasMore: args.offset + args.limit < list.length, total: list.length, archiveConfirmed: args.archived };
+    }
+    calls++;
+    const mid = args.id === "archived" ? "shared" : args.id === "chat-0" ? "shared" : "msg-" + args.id;
+    return { id: args.id, mapping: { node: node("user", mid, null, stamp - 8 * 86400000) } };
+  };
+  const inputs = { db, request, scope, now: () => now };
+  const first = await runSlice(inputs);
+  assert.equal(first.complete, true);
+  assert.deepEqual(first.coverage, { normal: true, archived: "included", projects: "included" });
+  assert.equal(db.messages.size, 57);
+  assert.equal(calls, 58);
+  assert.equal((await db.getState()).lastFullAt, now);
+  assert.equal((await db.getState()).checkpoint, null);
+  now += 5 * 60_000;
+  assert.equal((await runSlice(inputs)).complete, true);
+  assert.equal(db.messages.size, 57);
+  assert.equal(calls, 58);
+  assert.equal(db.messages.get("shared").createdAt, stamp - 8 * 86400000);
+});
+
+test("resumes after an interrupted page, including undated and missing conversations", async () => {
+  const db = memoryDb();
+  const scope = "b".repeat(64);
+  const items = ["undated", "deleted", "newer"].map(id => ({ id, update_time: null }));
+  let now = stamp;
+  let shouldFail = true;
+  const attempts = [];
+  const request = async (type, args) => {
+    if (type === "projects") return { items: [], cursor: null };
+    if (type === "list") {
+      if (args.archived) throw new SyncError("Archived filter unavailable", "ARCHIVE_UNSUPPORTED");
+      return { items, hasMore: false, total: 3 };
+    }
+    attempts.push(args.id);
+    now += 1;
+    if (args.id === "deleted") throw new SyncError("Missing", "NOT_FOUND");
+    if (args.id === "newer" && shouldFail) throw new SyncError("server requested a wait", "RATE_LIMIT", 120_000);
+    return { id: args.id, mapping: { node: node("user", args.id + "-message", null, null) } };
+  };
+  const inputs = { db, request, scope, now: () => now };
+  await assert.rejects(runSlice(inputs), error => error.code === "RATE_LIMIT");
+  assert.equal((await db.getState()).checkpoint.pageDone.length, 2);
+  assert.equal((await db.getState()).lastSuccessAt, undefined);
+  shouldFail = false;
+  const result = await runSlice(inputs);
+  assert.deepEqual(attempts, ["undated", "deleted", "newer", "newer"]);
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.coverage, { normal: true, archived: "unsupported", projects: "included" });
+  assert.equal(result.missing, 1);
+  assert.equal(db.messages.size, 2);
+  assert.ok(Array.from(db.messages.values()).every(row => row.createdAt === null));
+});
+
+test("a missing conversation in overlapping pages is counted once per scan", async () => {
+  const db = memoryDb();
+  const scope = "c".repeat(64);
+  const regular = Array.from({ length: 27 }, (_, i) => ({ id: "overlap-" + i, update_time: stamp - i * 1000 }));
+  let checks = 0;
+  let now = stamp + 1000;
+  const request = async (type, args) => {
+    if (type === "projects") return { items: [], cursor: null };
+    if (type === "list") {
+      const items = args.archived ? [] : regular.slice(args.offset, args.offset + args.limit);
+      return { items, total: args.archived ? 0 : regular.length, hasMore: !args.archived && args.offset === 0 };
+    }
+    if (args.id === "overlap-21") {
+      checks++;
+      throw new SyncError("Conversation missing", "NOT_FOUND");
+    }
+    return { id: args.id, mapping: {} };
+  };
+  const inputs = {db, scope, request, now: () => now};
+  const first = await runSlice(inputs);
+  assert.equal(checks, 1);
+  assert.equal(first.missing, 1);
+  now += 60_000;
+  const second = await runSlice(inputs);
+  assert.equal(checks, 2);
+  assert.equal(second.missing, 1);
+});
+
+test("project catalogue and conversation cursors backfill project-only history once", async () => {
+  const db = memoryDb();
+  const scope = "d".repeat(64);
+  let now = stamp + 1000;
+  let interruption = true;
+  const calls = [];
+  const entry = id => ({id, update_time: stamp});
+  const request = async (type, args) => {
+    if (type === "list") return { items: args.archived ? [] : [entry("shared")], total: 1, hasMore: false };
+    if (type === "projects") {
+      calls.push(["catalog", args.cursor]);
+      return args.cursor === null ? { items: [{id:"project-a"}], cursor:"catalog-next" } :
+        { items: [{id:"project-b"}], cursor:null };
+    }
+    if (type === "projectList") {
+      calls.push([args.id, args.cursor]);
+      if (args.id === "project-b") throw new SyncError("Project not found", "NOT_FOUND");
+      if (args.cursor === null) return { items: [entry("shared"), entry("project-only")], cursor:"next-thread" };
+      if (interruption) throw new SyncError("Network dropped", "NETWORK");
+      return { items: [entry("later-page")], cursor:null };
+    }
+    calls.push(["detail", args.id]);
+    return { id: args.id, mapping: {node:node("user", "message-" + args.id, null)} };
+  };
+  const inputs = {db, scope, request, now: () => now};
+  await assert.rejects(runSlice(inputs), error => error.code === "NETWORK");
+  assert.equal((await db.getState()).checkpoint.project.conversationsCursor, "next-thread");
+  assert.equal((await db.getState()).lastSuccessAt, undefined);
+  assert.equal(db.messages.size, 2);
+  interruption = false;
+  now += 300;
+  const result = await runSlice(inputs);
+  assert.equal(result.complete, true);
+  assert.equal(result.coverage.projects, "partial");
+  assert.equal(db.messages.size, 3);
+  assert.equal(calls.filter(pair => pair.join("/") === "detail/shared").length, 1);
+  assert.equal(calls.filter(pair => pair.join("/") === "detail/project-only").length, 1);
+});
+
+test("the project pass resumes the exact paused global page without losing earlier counts", async () => {
+  const db = memoryDb();
+  const scope = "e".repeat(64);
+  await db.setState(scope, {
+    checkpoint: {kind:"full",since:null,startedAt:stamp,archived:false,offset:20,processed:25,total:26,
+      missing:1,priorMissing:0,pageDone:[]}
+  });
+  const hits = [];
+  let blocked = true;
+  const request = async (type, args) => {
+    hits.push([type, args.id ?? args.offset ?? null]);
+    if (type === "projects") return {items:[{id:"project-a"}],cursor:null};
+    if (type === "projectList") {
+      if (blocked) throw new SyncError("Wait", "RATE_LIMIT");
+      return {items:[{id:"project-thread",update_time:stamp}],cursor:null};
+    }
+    if (type === "list") return {items:[],hasMore:false,total:25};
+    return {id:args.id,mapping:{node:node("user","message-project",null)}};
+  };
+  const inputs = {db, scope, request, now:() => stamp + 100};
+  await assert.rejects(runSlice(inputs), error => error.code === "RATE_LIMIT");
+  assert.equal((await db.getState()).checkpoint.resumeGlobal.offset, 20);
+  blocked = false;
+  const result = await runSlice(inputs);
+  assert.equal(result.complete, true);
+  assert.equal(result.coverage.projects, "included");
+  assert.equal(result.missing, 1);
+  assert.deepEqual(hits, [["projects",null],["projectList","project-a"],["projectList","project-a"],
+    ["detail","project-thread"],["list",20],["list",0]]);
+});

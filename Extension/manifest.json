@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "ChatGPT 消息统计 · Mac 配套扩展",
+  "version": "1.2.1",
+  "minimum_chrome_version": "120",
+  "description": "同步当前 ChatGPT 网页账号的对话历史，在本机统计你发送的消息。",
+  "permissions": [
+    "alarms",
+    "storage",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "https://chatgpt.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "history.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "options_page": "dashboard.html",
+  "action": {
+    "default_title": "ChatGPT 消息统计"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwv4OrF6etlYzZiGVQeZmAwNvwbEJaerEA205ELQdM5p+OUOMhrZT7QgpQqDQJLpBvlm+Tpw2+lzWLO3CajLudkDCRDKrS1GQ1KExxqK8sYoLSL9bDoklr63DxpaOHkrIftYnAPfdYTyEbF9/vee5WQf/CetdA2NPZo5Zp7lYk+jXfdAJaM6x8e0mUO7kfNhDgEx4GKF20OUOc6kT3rIVF1XhfsI2EtdilpX4eiXFlTlmqr+mR0Uf0JR5lmxFhgkma5hI0dvZ1dOFskWQyQWAcJnNtm4PoPbYnnobxskkRAZ8hRPZjJ519VSRDbew8Dec/FTfIZAMiX+cD9pF9b8C9wIDAQAB"
+}

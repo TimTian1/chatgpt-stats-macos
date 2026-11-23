@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ChatGPT 消息统计</title>
+    <link rel="stylesheet" href="dashboard.css">
+    <script type="module" src="dashboard.js"></script>
+  </head>
+  <body>
+    <main>
+      <header class="page-head">
+        <div>
+          <h1>ChatGPT 消息统计</h1>
+          <p class="subtitle">按 ChatGPT 网页历史统计你发送的消息，数据来自上次同步的账户和工作区。</p>
+        </div>
+        <div class="header-actions">
+          <details class="export-menu">
+            <summary>导出数据</summary>
+            <div class="export-options">
+              <button id="export-csv" type="button">导出 CSV</button>
+              <button id="export-json" type="button">导出 JSON</button>
+            </div>
+          </details>
+          <button class="primary" id="sync-now" type="button">立即同步</button>
+        </div>
+      </header>
+      <p id="account-hint" class="notice" hidden>请在此 Chrome 个人资料中打开并登录 <a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">ChatGPT 网页</a>，然后点“立即同步”。</p>
+      <p id="notice" class="notice" role="status" hidden></p>
+
+      <section class="overview" aria-label="消息总览">
+        <div class="stat featured"><h2>今天</h2><strong id="stat-today">—</strong><span id="label-today"></span></div>
+        <div class="stat"><h2>昨天</h2><strong id="stat-yesterday">—</strong><span id="label-yesterday"></span></div>
+        <div class="stat"><h2>近 7 天</h2><strong id="stat-last7">—</strong><span id="label-last7"></span></div>
+        <div class="stat"><h2>近 30 天</h2><strong id="stat-last30">—</strong><span id="label-last30"></span></div>
+        <div class="stat"><h2 id="heading-all">已同步累计</h2><strong id="stat-all">—</strong><span id="label-all">本地已同步</span></div>
+      </section>
+
+      <section class="panel trend">
+        <div class="section-heading">
+          <div><h2>每日消息</h2><p id="chart-caption" class="muted">按本机日期统计</p></div>
+          <div class="segmented" role="group" aria-label="图表时间范围">
+            <button type="button" data-range="7" aria-pressed="false">7 天</button>
+            <button type="button" data-range="30" aria-pressed="true">30 天</button>
+          </div>
+        </div>
+        <div class="chart-scroller"><div class="chart" id="chart" aria-label="点选日期查看当天消息"></div></div>
+      </section>
+
+      <section class="panel day-panel" id="day-panel">
+        <div class="section-heading">
+          <div><h2>每日明细</h2><p class="muted" id="day-count">读取中…</p></div>
+          <label class="date-label"><span>日期</span><input type="date" id="detail-date" required></label>
+        </div>
+        <div id="day-table" class="table-wrap"></div>
+        <button id="show-more" type="button" class="more" hidden>显示更多</button>
+      </section>
+
+      <div class="split">
+        <section class="panel breakdown">
+          <div class="section-heading">
+            <h2>模式与模型</h2>
+            <select id="breakdown-range" aria-label="模式与模型统计范围">
+              <option value="all">全部历史</option><option value="30">近 30 天</option>
+              <option value="7">近 7 天</option><option value="selected">所选日期</option>
+            </select>
+          </div>
+          <h3>产品模式</h3><div id="mode-counts" class="mode-counts"></div>
+          <h3>回复模型</h3><div id="model-counts" class="model-counts"></div>
+          <p class="footnote">缺少标签或标签冲突时归入 Unknown（未知）。</p>
+        </section>
+        <section class="panel sync-panel">
+          <div class="section-heading"><h2>同步状态</h2><span id="sync-badge" class="badge">读取中</span></div>
+          <dl class="sync-facts">
+            <div><dt>上次成功</dt><dd id="last-success">—</dd></div>
+            <div><dt>上次完整扫描</dt><dd id="last-full">—</dd></div>
+            <div><dt>覆盖范围</dt><dd id="coverage">等待同步</dd></div>
+            <div id="checkpoint-row" hidden><dt>扫描进度</dt><dd id="checkpoint"></dd></div>
+            <div id="retry-row" hidden><dt>下次重试</dt><dd id="retry-at"></dd></div>
+            <div id="sync-error-row" hidden><dt>最近异常</dt><dd id="sync-error"></dd></div>
+          </dl>
+          <div class="sync-config">
+            <label class="auto-label"><input type="checkbox" id="auto-sync"> 自动同步</label>
+            <label class="interval-label" for="sync-interval">间隔
+              <select id="sync-interval"><option value="5">5 分钟</option><option value="10" selected>10 分钟</option><option value="30">30 分钟</option><option value="60">60 分钟</option></select>
+            </label>
+          </div>
+          <div class="full-sync"><button id="sync-full" type="button">完整扫描历史</button>
+            <button id="publish-native" type="button">发送统计到 Mac 客户端</button></div>
+          <p class="footnote">仅计入网页历史可读取的对话。临时聊天、已删除或无法访问的对话可能缺失。</p>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>
