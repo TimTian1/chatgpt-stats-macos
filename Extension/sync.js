@@ -38,7 +38,7 @@ function shouldBypass(checkpoint, known, timestamp) {
   return !known.missing && timestamp !== null && checkpoint.kind !== "rescan";
 }
 
-export async function runSlice({ db, request, scope, force = false, now = Date.now, onProgress = () => {} }) {
+export async function runSlice({ db, request, scope, force = false, now = Date.now, sliceMs = WORK_SLICE, onProgress = () => {} }) {
   const state = await db.getState(scope);
   const beginning = now();
   let coverage = { normal: false, archived: "unverified", projects: "unverified" };
@@ -128,7 +128,7 @@ export async function runSlice({ db, request, scope, force = false, now = Date.n
         project.catalogCursor = catalog.cursor;
         project.catalogDone = catalog.cursor === null;
         await db.setState(scope, { checkpoint, lastCoverage: coverage });
-        if (now() - beginning >= WORK_SLICE) return { complete: false };
+        if (now() - beginning >= sliceMs) return { complete: false };
         continue;
       } else {
         const threadPage = await request("projectList", {
@@ -195,7 +195,7 @@ export async function runSlice({ db, request, scope, force = false, now = Date.n
       }
       processedOnPage++;
       onProgress({ ...checkpoint, total: page.total, processed: checkpoint.processed + processedOnPage });
-      if (now() - beginning >= WORK_SLICE && processedOnPage < page.items.length) {
+      if (now() - beginning >= sliceMs && processedOnPage < page.items.length) {
         return { complete: false };
       }
     }
@@ -223,7 +223,7 @@ export async function runSlice({ db, request, scope, force = false, now = Date.n
       await db.setState(scope, { checkpoint, lastCoverage: coverage });
     }
     onProgress(checkpoint);
-    if (now() - beginning >= WORK_SLICE) break;
+    if (now() - beginning >= sliceMs) break;
   }
   return { complete: false };
 }

@@ -8,10 +8,13 @@ const CONTINUE = "chatgpt-stats-continue";
 const MAC_POLL = "chatgpt-stats-mac-command";
 const TAB_MATCH = "https://chatgpt.com/*";
 const MIN_REQUEST_SPACING = 1600;
+const SLOW_REQUEST_SPACING = 5500;
+const SLOW_WINDOW = 30 * 60 * 1000;
 
 let running = false;
 let progress = null;
 let lastRequestAt = 0;
+let requestSpacing = MIN_REQUEST_SPACING;
 let pollingMac = false;
 const publish = orderedPublisher(() => publishSnapshot({
   runtime: chrome.runtime, storage: chrome.storage.local, db
@@ -51,7 +54,7 @@ async function historyTab() {
 }
 
 async function request(tabId, operation, fields = {}) {
-  const delay = MIN_REQUEST_SPACING - (Date.now() - lastRequestAt);
+  const delay = requestSpacing - (Date.now() - lastRequestAt);
   if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
   lastRequestAt = Date.now();
   let reply;
@@ -69,14 +72,20 @@ async function request(tabId, operation, fields = {}) {
 
 async function sync(force) {
   let scope = null;
-  const { syncStatus = {} } = await chrome.storage.local.get("syncStatus");
+  const { syncStatus = {}, slowHistoryUntil = 0 } = await chrome.storage.local.get(["syncStatus", "slowHistoryUntil"]);
   const now = Date.now();
+  // Bootstrap slow mode from a rate limit recorded by an older extension.
+  requestSpacing = slowHistoryUntil > now || syncStatus.code === "RATE_LIMIT"
+    ? SLOW_REQUEST_SPACING : MIN_REQUEST_SPACING;
   if (syncStatus.retryAt > now) {
     await planContinuation(syncStatus.retryAt);
     return;
   }
   try {
-    await chrome.storage.local.set({ syncStatus: { phase: "running", startedAt: now } });
+    await chrome.storage.local.set({
+      syncStatus: { phase: "running", startedAt: now },
+      ...(syncStatus.code === "RATE_LIMIT" && !slowHistoryUntil ? { slowHistoryUntil: now + SLOW_WINDOW } : {})
+    });
     const tabId = await historyTab();
     const identity = await request(tabId, "identity");
     if (!/^[a-f0-9]{64}$/.test(identity?.scope ?? "")) {
@@ -86,6 +95,7 @@ async function sync(force) {
     await chrome.storage.local.set({ activeScope: scope });
     const result = await runSlice({
       db, scope, force,
+      sliceMs: requestSpacing === SLOW_REQUEST_SPACING ? 45_000 : undefined,
       request: (operation, fields) => request(tabId, operation, fields),
       onProgress: value => { progress = { ...value }; }
     });
@@ -103,6 +113,7 @@ async function sync(force) {
       error.code === "RATE_LIMIT" ? 180_000 : 120_000
     ) : null;
     await chrome.storage.local.set({
+      ...(error.code === "RATE_LIMIT" ? { slowHistoryUntil: Date.now() + SLOW_WINDOW } : {}),
       ...(["AUTH", "SCOPE_CHANGED", "SCOPE_UNKNOWN"].includes(error.code) ? { activeScope: null } : {}),
       syncStatus: {
         phase: "error", code: error instanceof SyncError ? error.code : "INTERNAL", retryAt, finishedAt: Date.now(),
