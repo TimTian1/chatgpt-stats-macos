@@ -63,8 +63,13 @@ final class StatsModel: ObservableObject {
     @Published private(set) var requestAt: Date?
     @Published private(set) var unansweredRequest: Date?
     @Published private(set) var didLoad = false
+    @Published private(set) var canRequestSync = true
     private let storageURL: URL
-    init(storageURL: URL = StatsFiles.root) { self.storageURL = storageURL }
+    private let currentDate: () -> Date
+    init(storageURL: URL = StatsFiles.root, now: @escaping () -> Date = Date.init) {
+        self.storageURL = storageURL
+        self.currentDate = now
+    }
 
     private var selectedKey: String?
     private var snapshotVersion: Date?
@@ -76,8 +81,45 @@ final class StatsModel: ObservableObject {
 
     var todayCount: Int? { selected == nil ? nil : report.today }
     var isInitialBackfill: Bool { selected != nil && selected?.state.lastFullAt == nil }
+    var historyGapReasons: [String] {
+        guard let state = selected?.state else { return [] }
+        var reasons: [String] = []
+        if state.lastFullAt == nil { reasons.append("首次历史扫描尚未完成") }
+        if let coverage = state.lastCoverage {
+            if !coverage.normal { reasons.append("未归档对话范围尚未检查完") }
+            switch coverage.archived {
+            case "included", "empty": break
+            case "unsupported": reasons.append("归档对话列表不可用")
+            default: reasons.append("归档对话范围尚未核实")
+            }
+            switch coverage.projects {
+            case "included": break
+            case "partial": reasons.append("项目对话仅能读取一部分")
+            case "unsupported": reasons.append("项目对话列表不可用")
+            default: reasons.append("项目对话范围尚未核实")
+            }
+        } else {
+            reasons.append("未归档、归档和项目对话的覆盖范围尚未核实")
+        }
+        if let missing = state.lastMissing, missing > 0 {
+            reasons.append("上次历史扫描有 " + StatsFormat.number(missing) + " 个对话未能读取")
+        }
+        if let missing = state.lastRecentMissing, missing > 0 {
+            reasons.append("上次近期扫描有 " + StatsFormat.number(missing) + " 个对话未能读取")
+        }
+        return reasons
+    }
+    var hasIncompleteHistory: Bool { !historyGapReasons.isEmpty }
+    var coverageWarning: String { historyGapReasons.joined(separator: "；") }
+
+    private func updateSyncEligibility() {
+        let allowed = !pendingRequest && selected?.state.phase != "running" &&
+            (selected?.state.retryAt ?? 0) <= currentDate().timeIntervalSince1970 * 1000
+        if canRequestSync != allowed { canRequestSync = allowed }
+    }
 
     func reload() {
+        updateSyncEligibility()
         guard !inFlight else { mustReload = true; return }
         inFlight = true
         let previousVersion = snapshotVersion
@@ -128,7 +170,8 @@ final class StatsModel: ObservableObject {
     }
 
     private func apply(_ values: [ScopeSnapshot], force: Bool = false) {
-        let currentDay = Calendar.current.startOfDay(for: Date())
+        let now = currentDate()
+        let currentDay = Calendar.current.startOfDay(for: now)
         if let key = selectedKey, !values.contains(where: { $0.scope == key }) { selectedKey = nil }
         let next = values.first(where: { $0.scope == selectedKey }) ?? values.first
         if force || snapshots.count != values.count ||
@@ -139,7 +182,7 @@ final class StatsModel: ObservableObject {
         if let pending = requestAt {
             if lastEvent >= pending.timeIntervalSince1970 * 1000 {
                 requestAt = nil
-            } else if Date().timeIntervalSince(pending) >= 90 {
+            } else if now.timeIntervalSince(pending) >= 90 {
                 unansweredRequest = pending
                 requestAt = nil
             }
@@ -150,10 +193,11 @@ final class StatsModel: ObservableObject {
         if force || selected?.scope != next?.scope || selected?.publishedAt != next?.publishedAt ||
             calendarDay != currentDay || zone != TimeZone.current.identifier {
             selected = next
-            report = StatsReport(next?.messages ?? [])
+            report = StatsReport(next?.messages ?? [], now: now)
             calendarDay = currentDay
             zone = TimeZone.current.identifier
         }
+        updateSyncEligibility()
     }
 
     func choose(_ scope: String?) {
@@ -162,10 +206,12 @@ final class StatsModel: ObservableObject {
     }
 
     func noteSyncRequested() {
+        guard canRequestSync else { return }
         unansweredRequest = nil
-        requestAt = Date()
+        requestAt = currentDate()
+        updateSyncEligibility()
     }
-    var pendingRequest: Bool { requestAt.map { Date().timeIntervalSince($0) < 90 } ?? false }
+    var pendingRequest: Bool { requestAt.map { currentDate().timeIntervalSince($0) < 90 } ?? false }
 
     var statusLabel: String {
         if problem != nil { return "读取异常" }
@@ -179,7 +225,7 @@ final class StatsModel: ObservableObject {
             }
         }
         switch selected?.state.phase {
-        case "running": return "同步中"
+        case "running": return selected?.state.progress?.list == "recent" ? "更新近期对话" : "同步中"
         case "paused": return isInitialBackfill ? "首次扫描待继续" : "等待继续"
         case "error": return "同步异常"
         default: return selected == nil ? (didLoad ? "等待首次同步" : "读取中") : "已接收数据"
@@ -197,14 +243,20 @@ final class StatsModel: ObservableObject {
             default: return "浏览器暂时无法提供数据，请查看扩展的同步状态。"
             }
         }
-        if let error = selected?.state.lastError, !error.isEmpty { return error }
-        if selected == nil { return "请启用配套 Chrome 扩展，打开并登录 ChatGPT 网页。" }
-        if selected?.state.phase == "running" { return "正在读取此账户和工作区的网页历史。" }
-        if let p = selected?.state.progress {
-            let source = p.list == "projects" ? "项目对话" : p.list == "archived" ? "归档对话" : "未归档对话"
-            return "正在回填" + source + "，已检查 " + StatsFormat.number(p.processed) + " 个会话。"
+        if let error = selected?.state.lastError, !error.isEmpty {
+            return error + (hasIncompleteHistory ? " 已知覆盖限制：" + coverageWarning + "。" : "")
         }
+        if selected == nil { return "请启用配套 Chrome 扩展，打开并登录 ChatGPT 网页。" }
+        if let p = selected?.state.progress {
+            let source = p.list == "recent" ? "近期对话" : p.list == "projects" ? "项目对话" : p.list == "archived" ? "归档对话" : "未归档对话"
+            if selected?.state.phase == "running" {
+                return "正在更新" + source + "，已检查 " + StatsFormat.number(p.processed) + " 个会话。"
+            }
+            return "已保存" + source + "的扫描进度，已检查 " + StatsFormat.number(p.processed) + " 个会话。"
+        }
+        if selected?.state.phase == "running" { return "正在读取此账户和工作区的网页历史。" }
         if selected?.state.phase == "paused" { return "扩展已保存进度，稍后会继续扫描。" }
+        if hasIncompleteHistory { return coverageWarning + "。当前数字仅包含已同步的消息。" }
         if let success = selected?.state.lastSuccessAt { return "上次成功同步于 " + StatsFormat.timestamp(success) }
         return "已接收部分历史，正在等待首次同步完成。"
     }
@@ -297,11 +349,11 @@ struct FirstSyncView: View {
                         Button("重新读取") { model.reload() }.buttonStyle(.borderedProminent)
                     } else if model.diagnostic == nil {
                         Button("连接 Chrome…", action: onSetup).buttonStyle(.borderedProminent)
-                        if !model.pendingRequest {
+                        if model.canRequestSync {
                             Button("尝试同步") { model.noteSyncRequested(); onSync() }
                         }
                     } else {
-                        if !model.pendingRequest {
+                        if model.canRequestSync {
                             Button(model.diagnostic?.code == "waiting" ? "开始同步" : "重试同步") {
                                 model.noteSyncRequested()
                                 onSync()
@@ -352,9 +404,9 @@ struct StatsDashboardView: View {
                                     .padding(8)
                             }
                         } else {
-                            if model.isInitialBackfill {
+                            if model.hasIncompleteHistory {
                                 VStack(alignment: .leading, spacing: 5) {
-                                    Text("首次历史扫描尚未完成").font(.headline)
+                                    Text(model.coverageWarning).font(.headline)
                                     Text("目前已同步 " + StatsFormat.number(model.report.all) + " 条用户消息。后续扫描还可能补入今天和更早日期的消息。")
                                         .font(.callout).foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -438,7 +490,7 @@ struct StatsDashboardView: View {
                 } label: { Text("导出") }.fixedSize()
                 Button { model.noteSyncRequested(); onSync() } label: {
                     Label("立即同步", systemImage: "arrow.clockwise")
-                }.keyboardShortcut("r", modifiers: .command).disabled(model.pendingRequest)
+                }.keyboardShortcut("r", modifiers: .command).disabled(!model.canRequestSync)
             }
         }.padding(.horizontal, 24).frame(height: 65)
     }
@@ -447,7 +499,7 @@ struct StatsDashboardView: View {
         Group {
             Surface {
                 HStack(spacing: 0) {
-                    metric(model.isInitialBackfill ? "今天已同步" : "今天", model.report.today, true)
+                    metric("今天已同步", model.report.today, true)
                     Divider().padding(.vertical, 6)
                     metric("昨天", model.report.yesterday)
                     metric("近 7 天", model.report.week)
@@ -469,7 +521,7 @@ struct StatsDashboardView: View {
                     daySelection = true
                     pane = .detail
                 }.padding(.top, 10)
-                Text(model.isInitialBackfill ? "空白日期尚未读到消息。点选日期可查看已同步明细。" : "点选日期查看当天明细").font(.caption).foregroundStyle(.secondary)
+                Text(model.hasIncompleteHistory ? "空白日期尚未读到消息。点选日期可查看已同步明细。" : "点选日期查看当天已同步明细").font(.caption).foregroundStyle(.secondary)
             }
             HStack(alignment: .top, spacing: 14) {
                 Surface {
@@ -579,7 +631,13 @@ struct StatsDashboardView: View {
                     statusStrip
                     Divider()
                     fact("上次成功", model.selected?.state.lastSuccessAt.map(StatsFormat.timestamp) ?? "尚无成功记录")
-                    fact("上次完整扫描", model.selected?.state.lastFullAt.map(StatsFormat.timestamp) ?? "尚未完成")
+                    fact("上次历史扫描结束", model.selected?.state.lastFullAt.map(StatsFormat.timestamp) ?? "尚未完成")
+                    if let recent = model.selected?.state.lastRecentCompletedAt {
+                        fact("上次近期扫描结束", StatsFormat.timestamp(recent))
+                    }
+                    if let missing = model.selected?.state.lastRecentMissing, missing > 0 {
+                        fact("近期未能读取的对话", StatsFormat.number(missing))
+                    }
                     fact("本机接收时间", model.selected.map { StatsFormat.timestamp($0.publishedAt) } ?? "—")
                     fact("历史覆盖", coverage)
                     if let missing = model.selected?.state.lastMissing, missing > 0 {
@@ -603,7 +661,7 @@ struct StatsDashboardView: View {
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     if let onFullSync {
                         Button("重新扫描完整历史") { model.noteSyncRequested(); onFullSync() }
-                            .disabled(model.pendingRequest).padding(.top, 5)
+                            .disabled(!model.canRequestSync).padding(.top, 5)
                     }
                 }
             }
@@ -613,8 +671,12 @@ struct StatsDashboardView: View {
     private var coverage: String {
         guard let c = model.selected?.state.lastCoverage else { return "待核实" }
         var sources = [c.normal ? "未归档" : "未归档待完成"]
-        sources.append(c.archived == "included" ? "归档" :
-            (c.archived == "unsupported" ? "归档不可用" : "归档待核实"))
+        switch c.archived {
+        case "included": sources.append("归档")
+        case "empty": sources.append("归档列表已核实为空")
+        case "unsupported": sources.append("归档不可用")
+        default: sources.append("归档待核实")
+        }
         switch c.projects {
         case "included": sources.append("自己的项目对话")
         case "partial": sources.append("部分项目可读")

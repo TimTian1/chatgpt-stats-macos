@@ -186,26 +186,31 @@ function controls() {
 }
 
 function renderStatus(reply) {
-  const status = reply.status || {};
+  const status = reply.status?.scope && reply.status.scope !== reply.scope ? {} : reply.status || {};
   phase = status.phase || "idle";
+  if (phase === "success" && (state.recentCheckpoint || state.checkpoint)) phase = "paused";
   retryAt = status.retryAt ?? null;
   $("retry-row").hidden = !(retryAt > Date.now());
   $("retry-at").textContent = retryAt > Date.now() ? timestamp.format(retryAt) : "";
-  const names = {idle:"待同步", running:"同步中", paused:"等待继续", error:"同步异常", success:"已同步"};
+  const names = {idle:"待同步", running:"同步中", paused:"等待继续", error:"同步异常", success:"本轮扫描结束"};
   $("sync-badge").textContent = phase === "idle" && state.lastSuccessAt ? "就绪" : names[phase] || "待同步";
   $("sync-badge").dataset.phase = phase;
   $("last-success").textContent = state.lastSuccessAt ? timestamp.format(state.lastSuccessAt) : "尚无成功记录";
   $("last-full").textContent = state.lastFullAt ? timestamp.format(state.lastFullAt) : "尚未完成";
   const coverage = state.lastCoverage;
-  const archive = {included:"含已归档对话", unsupported:"归档列表不可用", unverified:"归档范围待核实"};
-  const coverageText = coverage ? (state.lastSuccessAt ? "未归档对话" : "扫描未归档对话") + " · " + (archive[coverage.archived] || archive.unverified) : "等待首次同步";
+  const archive = {included:"含已归档对话", empty:"归档列表已检查，暂无条目", unsupported:"归档列表不可用", unverified:"归档范围待核实"};
+  const coverageText = coverage ? (coverage.normal === true ? "未归档对话已检查" : "未归档范围待完成") + " · " + (archive[coverage.archived] || archive.unverified) : "历史范围待核实";
   const project = {included:"自己的项目对话", partial:"部分项目可读", unsupported:"项目列表不可用", unverified:"项目待核实"};
-  $("coverage").textContent = coverageText + (coverage?.projects ? " · " + project[coverage.projects] : "") + (state.lastMissing ? " · " + number.format(state.lastMissing) + " 个对话不可读取" : "");
-  const checkpoint = status.progress ?? state.checkpoint;
+  $("coverage").textContent = coverageText + " · " + (project[coverage?.projects] || project.unverified) +
+    (state.lastMissing ? " · " + number.format(state.lastMissing) + " 个历史对话不可读取" : "") +
+    (state.lastRecentMissing ? " · 近期有 " + number.format(state.lastRecentMissing) + " 个对话未能读取" : "") +
+    (state.lastRecentCompletedAt ? " · 近期扫描结束于 " + timestamp.format(state.lastRecentCompletedAt) : "");
+  const checkpoint = state.recentCheckpoint ?? status.progress ?? state.checkpoint;
   $("checkpoint-row").hidden = !checkpoint;
   if (checkpoint) {
-    const label = checkpoint.project ? "项目列表" : checkpoint.archived ? "归档列表" : "未归档列表";
-    const progress = Number.isFinite(checkpoint.processed) ? " · 已处理 " + number.format(checkpoint.processed) + " 个对话" : "";
+    const label = state.recentCheckpoint ? "近期列表" : checkpoint.project ? "项目列表" : checkpoint.archived ? "归档列表" : "未归档列表";
+    const processed = (checkpoint.processed ?? 0) + (checkpoint === status.progress ? 0 : checkpoint.pageDone?.length ?? 0);
+    const progress = Number.isFinite(processed) ? " · 已处理 " + number.format(processed) + " 个对话" : "";
     $("checkpoint").textContent = label + progress;
   }
   const error = status.lastError?.message ?? status.lastError;
@@ -238,7 +243,9 @@ async function refresh(force = false) {
     hasStatus = true;
     const currentScope = reply.scope || null;
     const latest = reply.state || {};
-    const stamp = JSON.stringify([currentScope, latest.lastSuccessAt, latest.checkpoint, reply.status?.phase]);
+    const stamp = JSON.stringify([currentScope, latest.lastSuccessAt, latest.lastRecentCompletedAt,
+      latest.checkpoint, latest.recentCheckpoint, latest.lastCoverage, latest.lastMissing,
+      latest.lastRecentMissing, reply.status?.phase]);
     const currentDay = dateKey();
     if (currentDay !== today && selected === today) selected = currentDay;
     const dayChanged = currentDay !== today;

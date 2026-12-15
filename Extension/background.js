@@ -1,5 +1,5 @@
 import * as db from "./db.js";
-import { runSlice, SyncError } from "./sync.js";
+import { FULL_RESCAN_INTERVAL, runSlice, SyncError } from "./sync.js";
 import { orderedPublisher, pollNative, publishSnapshot } from "./native-bridge.js";
 
 const DEFAULTS = { autoSync: true, intervalMinutes: 10 };
@@ -7,17 +7,26 @@ const POLL = "chatgpt-stats-poll";
 const CONTINUE = "chatgpt-stats-continue";
 const MAC_POLL = "chatgpt-stats-mac-command";
 const TAB_MATCH = "https://chatgpt.com/*";
+const HISTORY_PROTOCOL = 3;
+const TAB_REPAIR_INTERVAL = 5 * 60 * 1000;
 const MIN_REQUEST_SPACING = 1600;
 const SLOW_REQUEST_SPACING = 8000;
 const SLOW_WINDOW = 30 * 60 * 1000;
 const RECENT_INTERVAL = 10 * 60 * 1000;
+const MANUAL_RECENT_INTERVAL = 60 * 1000;
 const TAB_ERRORS = ["NO_TAB", "TAB_UNAVAILABLE"];
 
 let running = false;
+let activeTask = false;
+let activeFull = false;
+let activeInventory = false;
 let progress = null;
 let lastRequestAt = 0;
 let requestSpacing = MIN_REQUEST_SPACING;
 let pollingMac = false;
+let initializing = null;
+let continuationTail = Promise.resolve();
+const tabRepairAttempts = new Map();
 const publish = orderedPublisher(() => publishSnapshot({
   runtime: chrome.runtime, storage: chrome.storage.local, db
 }));
@@ -40,16 +49,30 @@ async function ensurePoll(settings) {
   }
 }
 
-async function planContinuation(at = 0) {
-  const now = Date.now();
-  const when = Math.max(now + 30_000, at);
-  const alarm = await chrome.alarms.get(CONTINUE);
-  if (!alarm || alarm.scheduledTime <= now || alarm.scheduledTime < at || alarm.scheduledTime > when) {
+function continuationOperation(operation) {
+  const pending = continuationTail.then(operation);
+  continuationTail = pending.catch(() => {});
+  return pending;
+}
+
+function planContinuation(at = 0) {
+  return continuationOperation(async () => {
+    const { syncStatus = {} } = await chrome.storage.local.get("syncStatus");
+    const now = Date.now();
+    const earliest = Math.max(at || 0, syncStatus.retryAt || 0);
+    const when = Math.max(now + 30_000, earliest);
+    const alarm = await chrome.alarms.get(CONTINUE);
+    if (alarm?.scheduledTime > now && alarm.scheduledTime >= earliest && alarm.scheduledTime <= when) return;
     await chrome.alarms.create(CONTINUE, { when });
-  }
+  });
+}
+
+function clearContinuation() {
+  return continuationOperation(() => chrome.alarms.clear(CONTINUE));
 }
 
 function needsContinuation(status) {
+  if (status?.waitingForManual || TAB_ERRORS.includes(status?.code)) return false;
   return ["running", "paused"].includes(status?.phase) || Boolean(status?.retryAt);
 }
 
@@ -64,27 +87,44 @@ function uiMaySend(sender) {
 }
 
 async function historyTab() {
-  const tabs = (await chrome.tabs.query({ url: TAB_MATCH })).filter(tab => !tab.discarded && Number.isInteger(tab.id));
+  const tabs = (await chrome.tabs.query({ url: TAB_MATCH })).filter(tab => {
+    if (tab.discarded || !Number.isInteger(tab.id)) return false;
+    try { return new URL(tab.url).origin === "https://chatgpt.com"; }
+    catch { return false; }
+  });
   tabs.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
   if (!tabs.length) throw new SyncError("请在 Chrome 中打开并登录 chatgpt.com，保留该标签页。", "NO_TAB");
-  for (const { id } of tabs) {
+  async function ready(id) {
     try {
-      const reply = await chrome.tabs.sendMessage(id, { type: "history-ready" }, { frameId: 0 });
-      if (reply?.ready === true) return id;
-    } catch { /* This tab may have been reloaded or discarded. */ }
+      const reply = await chrome.tabs.sendMessage(id, { type: "history-ready-v3" }, { frameId: 0 });
+      return reply?.ready === true && reply.protocol === HISTORY_PROTOCOL;
+    } catch { return false; }
   }
-  throw new SyncError("无法连接 ChatGPT 标签页。请刷新该网页后重试。", "TAB_UNAVAILABLE");
+  // Prefer any existing compatible script before touching another matching tab.
+  for (const { id } of tabs) if (await ready(id)) return id;
+  const candidate = tabs[0];
+  const now = Date.now(), attempted = tabRepairAttempts.get(candidate.id);
+  if (typeof chrome.scripting?.executeScript === "function" &&
+      (attempted === undefined || now - attempted >= TAB_REPAIR_INTERVAL)) {
+    tabRepairAttempts.set(candidate.id, now);
+    try {
+      // Host permissions still enforce the origin if the tab navigates after query.
+      await chrome.scripting.executeScript({ target: { tabId: candidate.id }, files: ["history.js"] });
+      if (await ready(candidate.id)) return candidate.id;
+    } catch { /* A single failed repair must not trigger refreshes or retry churn. */ }
+  }
+  throw new SyncError("暂时无法连接已打开的 ChatGPT 网页；已保留统计和进度，稍后会再检查连接。", "TAB_UNAVAILABLE");
 }
 
-async function request(tabId, operation, fields = {}) {
+async function request(tabId, runId, operation, fields = {}) {
   const delay = requestSpacing - (Date.now() - lastRequestAt);
   if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
   lastRequestAt = Date.now();
   let reply;
   try {
-    reply = await chrome.tabs.sendMessage(tabId, { type: "history", operation, ...fields }, { frameId: 0 });
+    reply = await chrome.tabs.sendMessage(tabId, { type: "history-v3", operation, ...fields, runId }, { frameId: 0 });
   } catch {
-    throw new SyncError("无法连接 ChatGPT 标签页。请刷新该网页后重试。", "TAB_UNAVAILABLE");
+    throw new SyncError("ChatGPT 网页连接已中断；已保留统计和进度，稍后会再检查连接。", "TAB_UNAVAILABLE");
   }
   if (reply?.ok === true) return reply.data;
   const error = reply?.error;
@@ -95,85 +135,159 @@ async function request(tabId, operation, fields = {}) {
   throw new SyncError(`${stage}：${error.message}${status}`, error.code, error.retryAfterMs);
 }
 
-async function sync(force) {
-  const { syncStatus = {}, slowHistoryUntil = 0, rateLimitCount = 0 } =
-    await chrome.storage.local.get(["syncStatus", "slowHistoryUntil", "rateLimitCount"]);
+async function sync(force, trigger, saved, readyTabId) {
+  const { syncStatus = {}, slowHistoryUntil = 0, rateLimitCount = 0 } = saved;
   const now = Date.now();
+  let recentOnly = false;
   // Bootstrap slow mode from a rate limit recorded by an older extension.
   requestSpacing = slowHistoryUntil > now || syncStatus.code === "RATE_LIMIT"
     ? SLOW_REQUEST_SPACING : MIN_REQUEST_SPACING;
-  if (syncStatus.retryAt > now) {
-    await planContinuation(syncStatus.retryAt);
-    return;
-  }
   try {
     await chrome.storage.local.set({
-      syncStatus: { phase: "running", startedAt: now },
+      syncStatus: { phase: "running", startedAt: now, fullInventoryRequested: activeFull },
       ...(syncStatus.code === "RATE_LIMIT" && !slowHistoryUntil ? { slowHistoryUntil: now + SLOW_WINDOW } : {})
     });
-    const tabId = await historyTab();
-    const identity = await request(tabId, "identity");
+    const tabId = readyTabId ?? await historyTab();
+    const runId = crypto.randomUUID();
+    const identity = await request(tabId, runId, "identity");
     if (!/^[a-f0-9]{64}$/.test(identity?.scope ?? "")) {
       throw new SyncError("无法确认当前登录账号。", "SCOPE_UNKNOWN");
     }
     const scope = identity.scope;
     await chrome.storage.local.set({ activeScope: scope });
     const observed = await db.getState(scope);
-    const recent = !force && Boolean(observed.recentCheckpoint ||
-      (observed.checkpoint && now - (observed.lastSuccessAt ?? 0) >= RECENT_INTERVAL));
+    const recentInterval = trigger === "manual" || trigger === "native" ? MANUAL_RECENT_INTERVAL : RECENT_INTERVAL;
+    const lastRecentCompleted = observed.lastRecentCompletedAt ?? observed.lastRecentAt ?? observed.lastSuccessAt ?? 0;
+    const fullIsFresh = observed.lastFullAt && now - observed.lastFullAt < FULL_RESCAN_INTERVAL &&
+      observed.lastCoverage?.projects;
+    const explicit = trigger === "manual" || trigger === "native";
+    const recent = !force && Boolean(observed.recentCheckpoint || (observed.checkpoint
+      ? now - lastRecentCompleted >= recentInterval : fullIsFresh && !explicit));
+    recentOnly = recent;
+    activeFull = !recent && (force || ["full", "rescan"].includes(observed.checkpoint?.kind) ||
+      (!observed.checkpoint && !fullIsFresh));
+    activeInventory = !recent || Boolean(observed.checkpoint);
     const result = await runSlice({
       db, scope, force, recent,
       sliceMs: recent ? 24_000 : requestSpacing === SLOW_REQUEST_SPACING ? 45_000 : undefined,
-      request: (operation, fields) => request(tabId, operation, fields),
+      request: (operation, fields) => request(tabId, runId, operation, fields),
       onProgress: value => { progress = { ...value }; }
     });
+    const missing = Number.isFinite(result.missing) && result.missing > 0;
+    const missingMessage = missing ? `${recent ? "近期" : "本次"}扫描已结束，但有 ${result.missing} 个对话暂时无法读取；已保留可读取的数据。` : undefined;
     if (result.complete && !(recent && observed.checkpoint)) {
-      await chrome.alarms.clear(CONTINUE);
-      await chrome.storage.local.set({ rateLimitCount: 0, syncStatus: { phase: "success", finishedAt: Date.now() } });
+      await chrome.storage.local.set({ rateLimitCount: 0, syncStatus: {
+        phase: missing ? "error" : "success", finishedAt: Date.now(), fullInventoryRequested: activeFull, recentOnly,
+        ...(missing ? { code: "PARTIAL", lastError: missingMessage } : {})
+      } });
+      await clearContinuation();
     } else {
       await chrome.storage.local.set({
-        ...(result.complete ? { rateLimitCount: 0 } : {}),
-        syncStatus: { phase: "paused", finishedAt: Date.now() }
+        syncStatus: { phase: "paused", finishedAt: Date.now(), fullInventoryRequested: activeFull, recentOnly,
+          ...(missing ? { lastError: missingMessage } : {}) }
       });
       await planContinuation();
     }
   } catch (error) {
     const rateLimited = error.code === "RATE_LIMIT";
     const retryCount = Math.min(4, Math.max(0, rateLimitCount) + 1);
-    const transient = ["RATE_LIMIT", "NETWORK", "TIMEOUT", "HTTP", ...TAB_ERRORS].includes(error.code);
-    const minimumDelay = rateLimited ? 180_000 * 2 ** (retryCount - 1) : TAB_ERRORS.includes(error.code) ? 60_000 : 120_000;
-    const retryAt = transient ? Date.now() + Math.max(
+    const transient = ["RATE_LIMIT", "NETWORK", "TIMEOUT", "HTTP"].includes(error.code);
+    const minimumDelay = rateLimited ? 180_000 * 2 ** (retryCount - 1) : 120_000;
+    const proposedRetryAt = transient ? Date.now() + Math.max(
       Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : 0,
       minimumDelay
     ) : null;
+    const { syncStatus: latestStatus = {}, slowHistoryUntil: latestSlowUntil = 0 } =
+      await chrome.storage.local.get(["syncStatus", "slowHistoryUntil"]);
+    const retryAt = Math.max(proposedRetryAt || 0, latestStatus.retryAt || 0) || null;
+    const waitingForManual = rateLimited && retryCount >= 4;
     await chrome.storage.local.set({
-      ...(rateLimited ? { slowHistoryUntil: retryAt + SLOW_WINDOW, rateLimitCount: retryCount } : {}),
+      ...(rateLimited ? { slowHistoryUntil: Math.max(latestSlowUntil, retryAt + SLOW_WINDOW), rateLimitCount: retryCount } : {}),
       ...(["AUTH", "SCOPE_CHANGED", "SCOPE_UNKNOWN"].includes(error.code) ? { activeScope: null } : {}),
       syncStatus: {
         phase: "error", code: error instanceof SyncError ? error.code : "INTERNAL", retryAt, finishedAt: Date.now(),
-        lastError: error instanceof SyncError ? error.message : "同步未完成，可能是数据格式变化或本机存储出错。"
+        fullInventoryRequested: activeFull, recentOnly, waitingForManual,
+        lastError: (error instanceof SyncError ? error.message : "同步未完成，可能是数据格式变化或本机存储出错。") +
+          (waitingForManual ? " 已连续多次被限流，自动重试已暂停；请在重试时间之后手动同步。" : "")
       }
     });
-    if (retryAt) await planContinuation(retryAt);
+    if (retryAt && !waitingForManual) await planContinuation(retryAt);
+    else await clearContinuation();
   }
 }
 
-function start(force = false) {
-  if (running) return { ok: false, error: "同步正在进行。" };
+async function preserveFailure() {
+  try {
+    const { syncStatus = {} } = await chrome.storage.local.get("syncStatus");
+    // A failed alarm or native publication must not erase a server cooldown.
+    if (syncStatus.retryAt > Date.now()) return;
+    await chrome.storage.local.set({ syncStatus: {
+      ...syncStatus, phase: "error", code: syncStatus.code ?? "INTERNAL",
+      lastError: syncStatus.lastError ?? "无法保存同步状态。"
+    } });
+  } catch { /* Keep the last durable status when storage itself is unavailable. */ }
+}
+
+async function start(force = false, trigger = "manual") {
+  if (running) return trigger === "native" && activeTask && activeInventory && (!force || activeFull)
+    ? { ok: true, covered: true } : { ok: false, error: "同步正在进行。" };
+  // Reserve before the first await so all tabs and alarm/native triggers share one job.
   running = true;
-  sync(force).catch(async () => {
-    await chrome.storage.local.set({ syncStatus: { phase: "error", lastError: "无法保存同步状态。" } }).catch(() => {});
-  }).then(() => publish()).catch(() => {}).finally(() => {
-    running = false;
-    progress = null;
-  });
-  return { ok: true };
+  activeFull = force;
+  activeInventory = force;
+  let launched = false;
+  try {
+    const saved = await chrome.storage.local.get(["syncStatus", "slowHistoryUntil", "rateLimitCount"]);
+    const syncStatus = saved.syncStatus ?? {};
+    activeFull ||= needsContinuation(syncStatus) && syncStatus.fullInventoryRequested === true;
+    if ((trigger === "poll" || trigger === "continue") && syncStatus.waitingForManual) {
+      await clearContinuation();
+      return { ok: false, error: syncStatus.lastError };
+    }
+    if (syncStatus.retryAt > Date.now()) {
+      if (needsContinuation(syncStatus)) await planContinuation(syncStatus.retryAt);
+      if (trigger === "native" && needsContinuation(syncStatus) && (!force || syncStatus.fullInventoryRequested)) {
+        return { ok: true, covered: true };
+      }
+      return { ok: false, error: "同步正在退避，请等界面显示的重试时间后再试。", retryAt: syncStatus.retryAt };
+    }
+    if (trigger === "continue" && !needsContinuation(syncStatus)) return { ok: true, skipped: true };
+    let readyTabId;
+    if (trigger === "poll" && TAB_ERRORS.includes(syncStatus.code)) {
+      await clearContinuation();
+      try { readyTabId = await historyTab(); }
+      catch { return { ok: false, error: syncStatus.lastError }; }
+    }
+    const explicit = trigger === "manual" || trigger === "native";
+    if ((!force || syncStatus.fullInventoryRequested) && (!explicit || syncStatus.recentOnly !== true) &&
+        !needsContinuation(syncStatus) &&
+        ["success", "PARTIAL"].includes(syncStatus.code ?? syncStatus.phase) &&
+        Date.now() - (syncStatus.finishedAt ?? 0) < MANUAL_RECENT_INTERVAL) {
+      return trigger === "native" ? { ok: true, covered: true } : { ok: false, error: "刚刚完成同步，请稍后再试。" };
+    }
+    launched = true;
+    activeTask = true;
+    sync(force, trigger, saved, readyTabId).catch(preserveFailure).then(() => publish()).catch(() => {}).finally(() => {
+      running = false;
+      activeTask = false;
+      activeFull = false;
+      activeInventory = false;
+      progress = null;
+    });
+    return { ok: true };
+  } catch {
+    await preserveFailure();
+    return { ok: false, error: "无法读取或保存本机同步状态。" };
+  } finally {
+    if (!launched) { running = false; activeFull = false; activeInventory = false; }
+  }
 }
 
 async function status() {
   const { activeScope = null, syncStatus = {} } = await chrome.storage.local.get(["activeScope", "syncStatus"]);
   const state = activeScope ? await db.getState(activeScope) : {};
-  const current = running ? { ...syncStatus, phase: "running" } : { ...syncStatus };
+  const current = running && !syncStatus.waitingForManual && !(syncStatus.retryAt > Date.now())
+    ? { ...syncStatus, phase: "running" } : { ...syncStatus };
   if (!running && current.phase === "running") {
     current.phase = "paused";
     current.lastError = "上次同步中断，已保存的进度会继续使用。";
@@ -182,7 +296,6 @@ async function status() {
 }
 
 async function configure(message) {
-  const { syncStatus = {} } = await chrome.storage.local.get("syncStatus");
   switch (message.type) {
     case "get-status": return status();
     case "publish-to-mac":
@@ -190,9 +303,6 @@ async function configure(message) {
       catch (error) { return { ok: false, error: error.message }; }
     case "sync-now":
     case "force-full-inventory":
-      if (syncStatus.retryAt > Date.now()) {
-        return { ok: false, error: "同步正在退避，请等界面显示的重试时间后再试。" };
-      }
       return start(message.type === "force-full-inventory");
     case "update-options": {
       const current = await options();
@@ -225,10 +335,15 @@ async function checkMac() {
   pollingMac = true;
   try {
     await pollNative(chrome.runtime, async command => {
-      const { nativeAcceptedId, syncStatus = {} } = await chrome.storage.local.get(["nativeAcceptedId", "syncStatus"]);
+      const { nativeAcceptedId, nativeDeferredId, syncStatus = {} } =
+        await chrome.storage.local.get(["nativeAcceptedId", "nativeDeferredId", "syncStatus"]);
       if (nativeAcceptedId === command.id) return true;
-      if (syncStatus.retryAt > Date.now() || !start(command.kind === "full").ok) return false;
-      await chrome.storage.local.set({ nativeAcceptedId: command.id });
+      if (syncStatus.waitingForManual && nativeDeferredId === command.id) return false;
+      if (!(await start(command.kind === "full", "native")).ok) {
+        await chrome.storage.local.set({ nativeDeferredId: command.id });
+        return false;
+      }
+      await chrome.storage.local.set({ nativeAcceptedId: command.id, nativeDeferredId: null });
       return true;
     });
   } catch { /* Chrome-only statistics remain available when the companion is offline. */ }
@@ -236,29 +351,24 @@ async function checkMac() {
 }
 
 function initializeQuietly() {
-  initialize().catch(() => {});
+  if (!initializing) initializing = initialize().catch(() => {}).finally(() => { initializing = null; });
+  return initializing;
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  initializeQuietly();
+  initializeQuietly().then(() => checkMac());
   publish().catch(() => {});
-  checkMac();
 });
 chrome.runtime.onStartup.addListener(() => {
-  initializeQuietly();
-  checkMac();
+  initializeQuietly().then(() => checkMac());
 });
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === MAC_POLL) {
     checkMac();
     recoverContinuation().catch(() => {});
   }
-  if (alarm.name === POLL) options().then(settings => { if (settings.autoSync) start(); }).catch(() => {});
-  if (alarm.name === CONTINUE) {
-    chrome.storage.local.get("syncStatus").then(({ syncStatus }) => {
-      if (needsContinuation(syncStatus)) start();
-    }).catch(() => {});
-  }
+  if (alarm.name === POLL) options().then(settings => { if (settings.autoSync) return start(false, "poll"); }).catch(() => {});
+  if (alarm.name === CONTINUE) start(false, "continue").catch(() => {});
 });
 chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
 chrome.runtime.onMessage.addListener((message, sender, reply) => {

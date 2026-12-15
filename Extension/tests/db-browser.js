@@ -11,7 +11,10 @@ export async function checkDatabase() {
   const conversation = { id: "c1", updatedAt: 1670000000000, checkedAt: 1680000000000 };
   check(Object.keys(await getState(a)).length === 0, "Empty scope has unexpected progress");
   const checkpoint = { kind: "full", archived: false, since: null, startedAt: 1680000000000, offset: 25,
-    processed: 5, total: 33, missing: 1, pageDone: [{ id: "c1", updatedAt: conversation.updatedAt, missing: false }] };
+    processed: 5, total: 33, missing: 1, pageDone: [{ id: "c1", updatedAt: conversation.updatedAt, missing: false }],
+    missingIds: ["missing-chat"], pendingPage: { items: [{id: "c1", update_time: conversation.updatedAt,
+      title: "SENSITIVE", metadata: { conversation_mode: "Chat", secret: "SENSITIVE" }}],
+      hasMore: true, total: 33, cursor: "test-cursor", archiveConfirmed: true } };
 
   await Promise.all([
     commitPage(a, [msg, { ...msg, mode: "Chat", model: "model-a", content: "SENSITIVE" }], [conversation],
@@ -26,6 +29,11 @@ export async function checkDatabase() {
   check(dashboard.messages[0].conversationId === "c1", "Canonical conversation changed");
   check(dashboard.state.checkpoint.pageDone[0].id === "c1" && dashboard.state.lastSuccessAt === 1670000000000,
     "Independent state patches did not merge");
+  const page = dashboard.state.checkpoint.pendingPage;
+  check(page.items[0].update_time === new Date(conversation.updatedAt).toISOString() &&
+    page.items[0].metadata.conversation_mode === "Chat" && page.cursor === "test-cursor" &&
+    page.archiveConfirmed && dashboard.state.checkpoint.missingIds[0] === "missing-chat",
+    "Persisted page lost its paging or counting metadata");
   check(!JSON.stringify(dashboard).includes("SENSITIVE"), "Private data leaked into snapshot");
   check(Object.keys(dashboard.messages[0]).length === 5, "Internal metadata exported");
   check((await getConversation(a, "c1")).checkedAt === conversation.checkedAt, "Conversation timestamp missing");
@@ -46,8 +54,15 @@ export async function checkDatabase() {
   const retained = await getDashboard(a);
   check(retained.messages.length === 1 && retained.state.checkpoint.offset === 25, "Invalid batch partially committed");
 
-  await setState(a, { checkpoint: null, lastCoverage: { normal: true, archived: "included" } });
-  check((await getState(a)).checkpoint === null, "Completed checkpoint retained");
+  // A checkpoint saved by 1.2.4 still loads, and a new recheck keeps its completion fields.
+  await setState(a, { recentCheckpoint: {kind: "incremental", recheck: true, recentPage: {
+    items: [], hasMore: false }}, lastRecentCompletedAt: conversation.checkedAt, lastRecentMissing: 1,
+    checkpoint: null, lastCoverage: { normal: true, archived: "included" } });
+  const complete = await getState(a);
+  check(complete.checkpoint === null, "Completed checkpoint retained");
+  check(complete.recentCheckpoint.recheck && complete.recentCheckpoint.recentPage.items.length === 0 &&
+    complete.lastRecentCompletedAt === conversation.checkedAt && complete.lastRecentMissing === 1,
+    "Recent checkpoint or completion metadata was dropped");
   try { await getDashboard("invalid"); } catch { return; }
   throw new Error("Invalid scope accepted");
 }

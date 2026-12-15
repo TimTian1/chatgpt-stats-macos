@@ -41,7 +41,7 @@ private func option(_ value: Any?, _ allowed: [String]) throws -> String {
 }
 
 private func parseState(_ raw: Any?) throws -> StatsState {
-    let s = try fields(raw, ["lastSuccessAt", "lastFullAt", "lastMissing", "lastCoverage", "phase", "lastError", "retryAt", "progress"])
+    let s = try fields(raw, ["lastSuccessAt", "lastFullAt", "lastMissing", "lastCoverage", "phase", "lastError", "retryAt", "progress", "lastRecentCompletedAt", "lastRecentMissing"])
     var coverage: StatsCoverage?
     if let raw = s["lastCoverage"], !(raw is NSNull) {
         let list = try fields(raw, ["normal", "archived", "projects"])
@@ -52,17 +52,20 @@ private func parseState(_ raw: Any?) throws -> StatsState {
         if let value = list["projects"], !(value is NSNull) {
             projects = try option(value, ["included", "partial", "unsupported", "unverified"])
         }
-        coverage = StatsCoverage(normal: normal.boolValue, archived: try option(list["archived"], ["included", "unsupported", "unverified"]), projects: projects)
+        coverage = StatsCoverage(normal: normal.boolValue, archived: try option(list["archived"], ["included", "empty", "unsupported", "unverified"]), projects: projects)
     }
     var progress: StatsProgress?
     if let raw = s["progress"], !(raw is NSNull) {
         let p = try fields(raw, ["list", "processed", "total"])
-        progress = StatsProgress(list: try option(p["list"], ["normal", "archived", "projects"]),
+        progress = StatsProgress(list: try option(p["list"], ["normal", "archived", "projects", "recent"]),
                                  processed: try integer(p["processed"]), total: try optionalInteger(p["total"]))
     }
     let allowedErrors = [
         "请在 Chrome 中打开并登录 ChatGPT。", "请刷新 ChatGPT 标签页后重试。", "ChatGPT 暂时限制请求，请稍后重试。",
-        "无法确认当前工作区，请重新同步。", "同步中断，已保存的进度会保留。", "同步未完成，请稍后重试。"
+        "无法确认当前工作区，请重新同步。", "同步中断，已保存的进度会保留。", "同步未完成，请稍后重试。",
+        "请打开可用的 ChatGPT 标签页后再同步。", "请在 ChatGPT 标签页检查登录或验证提示。",
+        "ChatGPT 暂时限制请求，已保存进度。", "连续遇到 ChatGPT 限流，已停止自动重试。冷却结束后可手动继续。",
+        "本轮有部分对话未能读取，已保存可用数据。"
     ]
     var lastError: String?
     if let raw = s["lastError"], !(raw is NSNull) {
@@ -75,7 +78,9 @@ private func parseState(_ raw: Any?) throws -> StatsState {
                       lastFullAt: try optionalInteger(s["lastFullAt"]).map(Double.init),
                       lastMissing: try optionalInteger(s["lastMissing"]), lastCoverage: coverage,
                       phase: phase, lastError: lastError, retryAt: try optionalInteger(s["retryAt"]).map(Double.init),
-                      progress: progress)
+                      progress: progress,
+                      lastRecentCompletedAt: try optionalInteger(s["lastRecentCompletedAt"]).map(Double.init),
+                      lastRecentMissing: try optionalInteger(s["lastRecentMissing"]))
 }
 
 private func parseMessage(_ raw: Any) throws -> StatsMessage {

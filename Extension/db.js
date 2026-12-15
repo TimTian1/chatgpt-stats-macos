@@ -116,22 +116,32 @@ function modeFields(source) {
   return result;
 }
 
-function recentPageFields(page) {
+function pendingPageFields(page) {
   if (!Array.isArray(page?.items) || page.items.length > 25 || typeof page.hasMore !== "boolean" ||
-      (page.hasMore && page.items.length === 0)) throw new TypeError("Invalid recent list page");
+      (page.hasMore && page.items.length === 0 && page.cursor == null)) throw new TypeError("Invalid list page");
   const items = page.items.map(item => {
     if (!validId(item?.id)) throw new TypeError("Invalid conversation identifier");
     const ms = asMilliseconds(item.update_time) ?? asMilliseconds(item.create_time);
     return { id: item.id, update_time: ms === null ? null : new Date(ms).toISOString(),
       ...modeFields(item), metadata: modeFields(item.metadata) };
   });
-  return { items, hasMore: page.hasMore, total: timestamp(page.total) };
+  return { items, hasMore: page.hasMore, total: timestamp(page.total),
+    ...(Object.hasOwn(page, "cursor") ? { cursor: page.cursor === null ? null : savedCursor(page.cursor) } : {}),
+    archiveConfirmed: page.archiveConfirmed === true, archiveEmpty: page.archiveEmpty === true };
+}
+
+function savedCursor(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 4096) {
+    throw new TypeError("Invalid project cursor");
+  }
+  return value;
 }
 
 function checkpointFields(progress, location = "main") {
   if (progress === null) return null;
   if (!["full", "incremental", "rescan"].includes(progress?.kind)) throw new TypeError("Invalid scan kind");
   const checkpoint = { kind: progress.kind, archived: progress.archived === true };
+  if (progress.recheck === true) checkpoint.recheck = true;
   for (const key of ["since", "startedAt", "offset", "processed", "total", "missing", "priorMissing"]) {
     if (Object.hasOwn(progress, key)) checkpoint[key] = Number.isSafeInteger(progress[key]) ? progress[key] : null;
   }
@@ -141,14 +151,16 @@ function checkpointFields(progress, location = "main") {
       return { id: item.id, updatedAt: timestamp(item.updatedAt), missing: item.missing === true };
     });
   }
+  if (progress.missingIds !== undefined) {
+    if (!Array.isArray(progress.missingIds) || progress.missingIds.some(id => !validId(id))) {
+      throw new TypeError("Invalid missing conversation list");
+    }
+    checkpoint.missingIds = [...new Set(progress.missingIds)];
+  }
   if (progress.project !== undefined) {
     if (location !== "main") throw new TypeError("Unexpected nested project scan");
     const project = progress.project;
-    const cursor = value => {
-      if (value === null) return null;
-      if (typeof value !== "string" || value.length === 0 || value.length > 4096) throw new TypeError("Invalid project cursor");
-      return value;
-    };
+    const cursor = value => value === null ? null : savedCursor(value);
     if (!Array.isArray(project.queue) || project.queue.length > 20 || project.queue.some(id => !validId(id))) {
       throw new TypeError("Invalid project checkpoint");
     }
@@ -168,14 +180,15 @@ function checkpointFields(progress, location = "main") {
   }
   if (progress.recentPage !== undefined) {
     if (location !== "recent") throw new TypeError("Unexpected recent list page");
-    checkpoint.recentPage = recentPageFields(progress.recentPage);
+    checkpoint.recentPage = pendingPageFields(progress.recentPage);
   }
+  if (progress.pendingPage !== undefined) checkpoint.pendingPage = pendingPageFields(progress.pendingPage);
   return checkpoint;
 }
 
 function stateFields(patch) {
   const result = {};
-  for (const key of ["watermark", "lastSuccessAt", "lastRecentAt", "lastFullAt", "lastMissing"]) {
+  for (const key of ["watermark", "lastSuccessAt", "lastRecentAt", "lastRecentCompletedAt", "lastRecentMissing", "lastFullAt", "lastMissing"]) {
     if (patch[key] !== undefined) result[key] = timestamp(patch[key]);
   }
   if (patch.checkpoint !== undefined) result.checkpoint = checkpointFields(patch.checkpoint);
@@ -184,7 +197,7 @@ function stateFields(patch) {
     const { normal, archived, projects } = patch.lastCoverage;
     result.lastCoverage = {
       normal: normal === true,
-      archived: ["included", "unsupported"].includes(archived) ? archived : "unverified",
+      archived: ["included", "empty", "unsupported"].includes(archived) ? archived : "unverified",
       ...(["included", "partial", "unsupported", "unverified"].includes(projects) ? { projects } : {})
     };
   }

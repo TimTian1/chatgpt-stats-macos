@@ -30,6 +30,8 @@ struct StatsState: Codable {
     let lastError: String?
     let retryAt: Double?
     var progress: StatsProgress? = nil
+    var lastRecentCompletedAt: Double? = nil
+    var lastRecentMissing: Int? = nil
 }
 
 struct ScopeSnapshot: Codable, Identifiable {

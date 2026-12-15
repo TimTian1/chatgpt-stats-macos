@@ -73,6 +73,18 @@ with tempfile.TemporaryDirectory(prefix="stats-native-") as temp:
     second_scope = "c" * 64
     assert call([begin(invalid, 0, stamp + 1, scope=second_scope), commit(invalid, 0, 0)])[-1]["ok"]
     assert json.loads((path.parent / (second_scope + ".json")).read_bytes())["messages"] == []
+    recent = str(uuid.uuid4())
+    recent_state = {"phase": "error", "lastRecentCompletedAt": stamp, "lastRecentMissing": 2,
+                    "lastError": "本轮有部分对话未能读取，已保存可用数据。",
+                    "lastCoverage": {"normal": True, "archived": "empty", "projects": "included"},
+                    "progress": {"list": "recent", "processed": 3, "total": None}}
+    assert call([frame("begin", snapshotId=recent, scope=second_scope, generatedAt=stamp + 2,
+                       count=0, state=recent_state), commit(recent, 0, 0)])[-1]["ok"]
+    persisted = json.loads((path.parent / (second_scope + ".json")).read_bytes())["state"]
+    assert persisted["lastRecentMissing"] == 2 and persisted["lastRecentCompletedAt"] == stamp
+    assert persisted["progress"]["list"] == "recent"
+    assert persisted["lastCoverage"]["archived"] == "empty"
+    assert persisted["lastError"] == "本轮有部分对话未能读取，已保存可用数据。"
     assert call([frame("diagnostic", code="signed_out")])[-1]["ok"]
     assert json.loads((root / "diagnostic.json").read_bytes())["code"] == "signed_out"
     assert call([frame("poll")])[-1]["command"] is None

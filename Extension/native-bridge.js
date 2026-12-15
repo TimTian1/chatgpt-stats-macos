@@ -54,9 +54,12 @@ function friendlyError(status) {
   switch (status.code) {
     case "NO_TAB":
     case "AUTH": return "请在 Chrome 中打开并登录 ChatGPT。";
-    case "TAB_UNAVAILABLE":
-    case "FORBIDDEN": return "请刷新 ChatGPT 标签页后重试。";
-    case "RATE_LIMIT": return "ChatGPT 暂时限制请求，请稍后重试。";
+    case "TAB_UNAVAILABLE": return "请打开可用的 ChatGPT 标签页后再同步。";
+    case "FORBIDDEN": return "请在 ChatGPT 标签页检查登录或验证提示。";
+    case "RATE_LIMIT": return status.waitingForManual
+      ? "连续遇到 ChatGPT 限流，已停止自动重试。冷却结束后可手动继续。"
+      : "ChatGPT 暂时限制请求，已保存进度。";
+    case "PARTIAL": return "本轮有部分对话未能读取，已保存可用数据。";
     case "SCOPE_UNKNOWN":
     case "SCOPE_CHANGED": return "无法确认当前工作区，请重新同步。";
     case "NETWORK":
@@ -69,21 +72,27 @@ function safeNumber(n) {
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
-function publicState(state, status) {
+function publicState(state, status, scope) {
+  if (status.scope && status.scope !== scope) status = {};
   const coverage = state.lastCoverage;
+  const recent = state.recentCheckpoint;
+  const checkpoint = recent ?? state.checkpoint;
+  const phase = PHASES.has(status.phase) ? status.phase : "idle";
   return {
     lastSuccessAt: safeNumber(state.lastSuccessAt),
     lastFullAt: safeNumber(state.lastFullAt),
     lastMissing: safeNumber(state.lastMissing),
+    lastRecentCompletedAt: safeNumber(state.lastRecentCompletedAt),
+    lastRecentMissing: safeNumber(state.lastRecentMissing),
     lastCoverage: coverage ? {normal: coverage.normal === true,
-      archived: ["included", "unsupported"].includes(coverage.archived) ? coverage.archived : "unverified",
+      archived: ["included", "empty", "unsupported"].includes(coverage.archived) ? coverage.archived : "unverified",
       ...(["included", "partial", "unsupported", "unverified"].includes(coverage.projects) ? {projects: coverage.projects} : {})} : null,
-    progress: state.checkpoint ? {
-      list: state.checkpoint.project ? "projects" : state.checkpoint.archived ? "archived" : "normal",
-      processed: (safeNumber(state.checkpoint.processed) ?? 0) + (state.checkpoint.pageDone?.length ?? 0),
+    progress: checkpoint ? {
+      list: recent ? "recent" : checkpoint.project ? "projects" : checkpoint.archived ? "archived" : "normal",
+      processed: (safeNumber(checkpoint.processed) ?? 0) + (checkpoint.pageDone?.length ?? 0),
       total: null
     } : null,
-    phase: PHASES.has(status.phase) ? status.phase : "idle",
+    phase: checkpoint && phase === "success" ? "paused" : phase,
     lastError: friendlyError(status),
     retryAt: safeNumber(status.retryAt)
   };
@@ -109,7 +118,7 @@ export async function publishSnapshot({runtime, storage, db}) {
     const matches = (stage, index) => reply => reply.type === "ack" && reply.stage === stage &&
       reply.snapshotId === snapshotId && (index === undefined || reply.index === index);
     await channel.send({type: "begin", scope, snapshotId, generatedAt: Date.now(),
-      count: messages.length, state: publicState(state, status)}, matches("begin"));
+      count: messages.length, state: publicState(state, status, scope)}, matches("begin"));
     let chunks = 0;
     for (let i = 0; i < messages.length; i += CHUNK_SIZE) {
       const records = messages.slice(i, i + CHUNK_SIZE).map(({id, conversationId, createdAt, mode, model}) =>

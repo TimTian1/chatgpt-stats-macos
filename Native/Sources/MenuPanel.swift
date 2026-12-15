@@ -31,7 +31,7 @@ struct StatsMenuView: View {
                         .buttonStyle(.borderedProminent)
                     Button { model.noteSyncRequested(); onSync() } label: {
                         Label("同步", systemImage: "arrow.clockwise")
-                    }.disabled(model.pendingRequest)
+                    }.disabled(!model.canRequestSync)
                 } else {
                     Button("打开统计窗口", action: onOpen)
                 }
@@ -54,14 +54,15 @@ struct StatsMenuView: View {
 
     private var summary: some View {
         Group {
-            if model.isInitialBackfill {
-                Text("首次历史扫描尚未完成")
+            if model.hasIncompleteHistory {
+                Text(model.coverageWarning)
                     .font(.subheadline.weight(.semibold)).foregroundStyle(StatsFormat.accent)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 18).padding(.top, 12)
             }
             HStack(alignment: .bottom, spacing: 12) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(model.isInitialBackfill ? "今天已同步" : "今日消息").font(.subheadline).foregroundStyle(.secondary)
+                    Text("今天已同步").font(.subheadline).foregroundStyle(.secondary)
                     Text(StatsFormat.number(model.report.today))
                         .font(.system(size: 44, weight: .semibold, design: .rounded)).monospacedDigit()
                         .lineLimit(1).minimumScaleFactor(0.5)
@@ -70,7 +71,7 @@ struct StatsMenuView: View {
                 VStack(alignment: .trailing, spacing: 3) {
                     WeekBars(days: Array(model.report.days.suffix(7)))
                         .frame(width: 102, height: 36)
-                    Text(model.isInitialBackfill ? "近 7 天已同步" : "近 7 天").font(.caption2).foregroundStyle(.secondary)
+                    Text("近 7 天已同步").font(.caption2).foregroundStyle(.secondary)
                 }.padding(.bottom, 5)
             }.padding(.horizontal, 18).padding(.top, 17)
 

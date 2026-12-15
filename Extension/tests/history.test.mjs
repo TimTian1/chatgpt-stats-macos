@@ -17,6 +17,7 @@ function client() {
   const identity = {user: {id: "user-one"}, account: {id: "space-one"}, accessToken: "fixture-only"};
   const calls = [];
   const pending = [];
+  let time = Date.now();
   let listener;
   const runtime = {id: "test-extension", onMessage: {addListener(fn) { listener = fn; }}};
   async function fetch(url, options) {
@@ -31,21 +32,22 @@ function client() {
   }
   vm.runInNewContext(source, {
     chrome: {runtime}, location: {origin}, TextEncoder, atob, URL, URLSearchParams,
-    AbortController, setTimeout, clearTimeout, crypto: webcrypto, fetch
+    AbortController, setTimeout, clearTimeout, crypto: webcrypto, fetch,
+    Date: class extends Date { static now() { return time; } }
   });
   function request(operation, fields = {}) {
     return new Promise(resolve => {
-      assert.equal(listener({type: "history", operation, ...fields}, {id: runtime.id}, resolve), true);
+      assert.equal(listener({type: "history-v3", operation, ...fields}, {id: runtime.id}, resolve), true);
     });
   }
-  async function scope() {
-    const result = await request("identity");
+  async function scope(runId) {
+    const result = await request("identity", {runId});
     assert.equal(result.ok, true);
     assert.match(result.data.scope, /^[a-f\d]{64}$/);
     assert.deepEqual(Object.keys(result.data), ["scope"]);
     return result.data.scope;
   }
-  return {identity, calls, pending, listener, request, scope};
+  return {identity, calls, pending, listener, request, scope, advance: ms => { time += ms; }};
 }
 
 test("only the installed extension can invoke the transport", () => {
@@ -66,6 +68,39 @@ test("workspace and user switches invalidate scope before history is requested",
   }
   assert.notEqual(await c.scope(), first);
   assert.ok(c.calls.every(call => call.url.pathname === "/api/auth/session"));
+});
+
+test("one batch reuses the scoped session, then checks again after expiry", async () => {
+  const c = client(), runId = "batch-one", scope = await c.scope(runId);
+  c.pending.push(json({items: [], total: 0}), json({id: "c1", mapping: {}}));
+  assert.equal((await c.request("list", {scope, runId})).ok, true);
+  assert.equal((await c.request("detail", {scope, runId, id: "c1"})).ok, true);
+  assert.equal(c.calls.filter(call => call.url.pathname === "/api/auth/session").length, 1);
+  c.advance(31_000);
+  c.identity.account.id = "workspace-changed";
+  const reply = await c.request("detail", {scope, runId, id: "c1"});
+  assert.equal(reply.error.code, "SCOPE_CHANGED");
+  assert.equal(c.calls.at(-1).url.pathname, "/api/auth/session");
+});
+
+test("a failed authenticated request discards the session and does not retry internally", async () => {
+  const c = client(), runId = "batch-one", scope = await c.scope(runId);
+  c.pending.push(json({}, 401));
+  assert.equal((await c.request("list", {scope, runId})).error.code, "AUTH");
+  assert.equal(c.calls.length, 2);
+  c.pending.push(json({items: [], total: 0}));
+  assert.equal((await c.request("list", {scope, runId})).ok, true);
+  assert.equal(c.calls.filter(call => call.url.pathname === "/api/auth/session").length, 2);
+});
+
+test("short pages and missing project cursors cannot silently mark the list complete", async () => {
+  const c = client(), scope = await c.scope();
+  c.pending.push(json({items: [{id: "first"}], total: 4, offset: 0, limit: 25}));
+  const global = await c.request("list", {scope, limit: 25});
+  assert.equal(global.data.hasMore, true);
+  c.pending.push(json({items: [{id: "first"}], total: 4}));
+  const project = await c.request("projectList", {scope, id: "project"});
+  assert.equal(project.error.code, "SCHEMA");
 });
 
 test("archived list preserves paging and mode and drops private properties", async () => {
@@ -119,6 +154,22 @@ test("an archive filter rejected by HTTP or ignored is reported as unsupported",
     const {ok, error} = await c.request("list", {scope, archived: true});
     assert.equal(ok, false);
     assert.equal(error.code, "ARCHIVE_UNSUPPORTED");
+  }
+});
+
+test("only an explicitly empty first archive page confirms an empty archive", async () => {
+  const c = client(), scope = await c.scope();
+  for (const [fixture, offset, expected] of [
+    [{items: [], total: 0}, 0, true],
+    [{items: [], has_more: false}, 0, true],
+    [{items: []}, 0, false],
+    [{items: [], has_more: false, total: 1}, 0, false],
+    [{items: [], has_more: false}, 20, false]
+  ]) {
+    c.pending.push(json(fixture));
+    const reply = await c.request("list", {scope, archived: true, offset});
+    assert.equal(reply.ok, true);
+    assert.equal(reply.data.archiveEmpty, expected);
   }
 });
 

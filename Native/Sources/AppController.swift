@@ -64,9 +64,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.reload()
         guard let button = statusItem?.button else { return }
         if let count = model.todayCount {
-            button.title = count.formatted() + (model.isInitialBackfill ? "…" : "")
+            button.title = count.formatted() + (model.hasIncompleteHistory ? "…" : "")
             button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            let caption = model.isInitialBackfill ? "今天已同步 \(count) 条，首次回填中" : "今天 \(count) 条"
+            let caption = "今天已同步 \(count) 条" + (model.hasIncompleteHistory ? "，历史覆盖尚未完整核实" : "")
             button.toolTip = caption
             button.setAccessibilityLabel("ChatGPT 消息统计，" + caption)
         } else {

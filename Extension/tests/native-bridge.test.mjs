@@ -55,7 +55,7 @@ test("native snapshot is sent in bounded chunks and committed only after their a
   assert.deepEqual(messages.filter(m => m.type === "chunk").map(m => m.index), [0, 1, 2]);
   assert.equal(messages[0].scope, workspace);
   assert.equal(messages[0].count, 503);
-  assert.equal(messages[0].state.lastError, "ChatGPT 暂时限制请求，请稍后重试。");
+  assert.equal(messages[0].state.lastError, "ChatGPT 暂时限制请求，已保存进度。");
   assert.equal(messages.at(-1).count, 503);
   assert.equal(messages.at(-1).chunks, 3);
   assert.equal(new Set(messages.map(m => m.snapshotId)).size, 1);
@@ -116,4 +116,32 @@ test("unexpected operations from host cannot start a job", async () => {
   const {runtime, messages} = mockHost(() => ({ok: true, type: "poll", command: {kind: "other", id: commandId}}));
   await assert.rejects(pollNative(runtime, () => assert.fail()), /无效/);
   assert.equal(messages.length, 1);
+});
+
+test("recent progress and missing detail counts survive native publication", async () => {
+  const host = mockHost();
+  const args = inputs(host.runtime, []);
+  args.db.getDashboard = async () => ({messages: [], state: {
+    lastFullAt: 1710000000000, lastRecentCompletedAt: 1710000010000, lastRecentMissing: 2,
+    checkpoint: {project: {}, processed: 500},
+    recentCheckpoint: {processed: 4, pageDone: [{id: "c1"}, {id: "c2"}]},
+    lastCoverage: {normal: false, archived: "unverified", projects: "partial"}
+  }});
+  await publishSnapshot(args);
+  const state = host.messages[0].state;
+  assert.deepEqual(state.progress, {list: "recent", processed: 6, total: null});
+  assert.equal(state.phase, "paused");
+  assert.equal(state.lastRecentCompletedAt, 1710000010000);
+  assert.equal(state.lastRecentMissing, 2);
+  assert.deepEqual(state.lastCoverage, {normal: false, archived: "unverified", projects: "partial"});
+});
+
+test("an unrelated scope cannot lend its running status or cooldown to this snapshot", async () => {
+  const host = mockHost();
+  await publishSnapshot(inputs(host.runtime, [], {status: {
+    scope: "a".repeat(64), phase: "error", code: "RATE_LIMIT", retryAt: 1910000000000
+  }}));
+  assert.equal(host.messages[0].state.phase, "idle");
+  assert.equal(host.messages[0].state.lastError, null);
+  assert.equal(host.messages[0].state.retryAt, null);
 });

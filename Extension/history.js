@@ -1,12 +1,15 @@
 (() => {
-  if (location.origin !== "https://chatgpt.com" || globalThis.__chatStatsHistoryReady) return;
-  globalThis.__chatStatsHistoryReady = true;
+  if (location.origin !== "https://chatgpt.com" || globalThis.__chatStatsHistoryProtocol === 3) return;
+  globalThis.__chatStatsHistoryProtocol = 3;
 
   const idPattern = /^[A-Za-z0-9_-]{1,128}$/;
   const modelPattern = /^[a-z0-9][a-z0-9_.:-]{0,79}$/i;
   const recognizedRoles = new Set(["user", "assistant", "system", "developer", "tool"]);
   const modeFields = ["chatgpt_mode", "conversation_mode", "product_mode"];
   const flagFields = ["is_visually_hidden_from_conversation", "is_system_generated", "is_synthetic", "is_automated", "is_user_system_message"];
+  const sessionLifetime = 30_000;
+  let sessionForRun = null;
+  globalThis.addEventListener?.("pagehide", () => { sessionForRun = null; });
   const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
   const validId = value => typeof value === "string" && idPattern.test(value);
   const integer = value => Number.isSafeInteger(value) && value >= 0;
@@ -143,10 +146,12 @@
     }
     const total = integer(data.total) ? data.total : null;
     if (data.has_more != null && typeof data.has_more !== "boolean") throw new HistoryError("SCHEMA", "无法识别分页标记。");
-    const hasMore = data.has_more ?? (total === null ? items.length === pageLimit : pageOffset + pageLimit < total);
+    const hasMore = data.has_more ?? (total === null ? items.length === pageLimit : pageOffset + items.length < total);
     if (hasMore && !items.length) throw new HistoryError("SCHEMA", "对话列表分页没有进展。");
+    const archiveEmpty = archived && pageOffset === 0 && items.length === 0 && !hasMore &&
+      (total === 0 || (total === null && data.has_more === false));
     return {items: items.map(itemProjection), total, hasMore, offset: pageOffset, limit: pageLimit,
-      archiveConfirmed: archived && items.some(item => item?.is_archived === true)};
+      archiveConfirmed: archived && items.some(item => item?.is_archived === true), archiveEmpty};
   }
 
   function validCursor(cursor) {
@@ -170,6 +175,10 @@
     const data = await readJson(path + "?" + query, headers, request.operation);
     if (!object(data) || !Array.isArray(data.items)) throw new HistoryError("SCHEMA", "无法识别项目列表。");
     const next = data.cursor ?? null;
+    if (next === null && (data.has_more === true ||
+        (cursor === null && !directory && integer(data.total) && data.total > data.items.length))) {
+      throw new HistoryError("SCHEMA", "项目列表还有记录，但未返回下一页游标。");
+    }
     if (next !== null && (!validCursor(next) || next === cursor)) {
       throw new HistoryError("SCHEMA", "项目列表返回了无效或重复的游标。");
     }
@@ -220,27 +229,44 @@
   }
 
   async function handle(request) {
-    const operation = request.operation;
+    const { operation, runId, scope } = request;
     if (!["identity", "list", "detail", "projects", "projectList"].includes(operation)) {
       throw new HistoryError("INVALID_REQUEST", "无效的操作。");
     }
-    if (operation !== "identity" && (typeof request.scope !== "string" || !/^[a-f0-9]{64}$/.test(request.scope))) {
+    if (operation !== "identity" && (typeof scope !== "string" || !/^[a-f0-9]{64}$/.test(scope))) {
       throw new HistoryError("INVALID_REQUEST", "请先确认当前登录账号。");
     }
-    const session = await sessionIdentity(request.scope);
-    if (operation === "identity") return {scope: session.scope};
-    if (operation === "list") return list(request, session.headers);
-    if (operation === "projects" || operation === "projectList") return projectPage(request, session.headers);
-    return detail(request.id, session.headers);
+    if (runId !== undefined && !validId(runId)) throw new HistoryError("INVALID_REQUEST", "无效的同步批次。");
+    if (operation === "identity") sessionForRun = null;
+    try {
+      let session;
+      if (runId !== undefined && sessionForRun?.id === runId &&
+          sessionForRun.session.scope === scope && sessionForRun.expiresAt > Date.now()) {
+        session = sessionForRun.session;
+      } else {
+        session = await sessionIdentity(scope);
+        // Only the tab retains these headers, bounded by time and by the worker's current batch.
+        if (runId !== undefined) sessionForRun = {id: runId, session, expiresAt: Date.now() + sessionLifetime};
+      }
+      if (operation === "identity") return {scope: session.scope};
+      if (operation === "list") return await list(request, session.headers);
+      if (operation === "projects" || operation === "projectList") return await projectPage(request, session.headers);
+      return await detail(request.id, session.headers);
+    } catch (error) {
+      if (["AUTH", "FORBIDDEN", "SCOPE_CHANGED", "SCOPE_UNKNOWN", "RATE_LIMIT"].includes(error.code)) {
+        sessionForRun = null;
+      }
+      throw error;
+    }
   }
 
   chrome.runtime.onMessage.addListener((request, sender, reply) => {
     if (sender.id !== chrome.runtime.id) return false;
-    if (request?.type === "history-ready") {
-      reply({ready: true});
+    if (request?.type === "history-ready-v3") {
+      reply({ready: true, protocol: 3});
       return false;
     }
-    if (request?.type !== "history") return false;
+    if (request?.type !== "history-v3") return false;
     handle(request).then(data => reply({ok: true, data}), error => {
       const safe = error instanceof HistoryError ? error : new HistoryError("INTERNAL", "读取历史时发生错误。");
       reply({ok: false, error: {code: safe.code, message: safe.message, status: safe.status,

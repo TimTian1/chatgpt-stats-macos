@@ -108,10 +108,9 @@ const fixture = (id, role, parent, date, metadata = {}) => ({
 let chrome;
 try {
   chrome = await launch();
-  const { id } = await chrome.call("Extensions.loadUnpacked", { path: extension });
-  const dashboardUrl = "chrome-extension://" + id + "/dashboard.html";
   const web = await chrome.tab();
   const requests = [];
+  let pageLoads = 0;
   const fixtureErrors = [];
   chrome.listeners.set("Fetch.requestPaused", ({ params, sessionId }) => {
     const url = new URL(params.request.url);
@@ -119,7 +118,10 @@ try {
     let mime = "text/html; charset=utf-8";
     let status = 200;
     if (url.hostname !== "chatgpt.com") status = 404;
-    else if (url.pathname === "/") body = "<!doctype html><title>Local mock account history</title>";
+    else if (url.pathname === "/") {
+      pageLoads++;
+      body = "<!doctype html><title>Local mock account history</title>";
+    }
     else {
       requests.push(url.pathname);
       mime = "application/json";
@@ -159,7 +161,9 @@ try {
   await chrome.call("Fetch.enable", { patterns:[{ urlPattern:"https://chatgpt.com/*" }] }, web);
   await chrome.call("Page.navigate", { url:"https://chatgpt.com/" }, web);
   await until(() => chrome.evalIn(web, "document.title === 'Local mock account history'"), "Mock web page did not load.");
-  await wait(500);
+  // The tab already exists when the extension is loaded, as it would after an update.
+  const { id } = await chrome.call("Extensions.loadUnpacked", { path: extension });
+  const dashboardUrl = "chrome-extension://" + id + "/dashboard.html";
 
   const dash = await chrome.tab(dashboardUrl);
   const evaluate = exp => chrome.evalIn(dash, exp);
@@ -184,15 +188,22 @@ try {
   assert.match(await evaluate("document.getElementById('model-counts').textContent"), /mock-actual/);
   assert.equal(await evaluate("document.getElementById('day-table').textContent.includes('user-today')"), true);
   assert.equal(requests.filter(p => p.startsWith("/backend-api/conversation/")).length, 3);
+  assert.equal(requests.filter(p => p === "/api/auth/session").length, 1);
 
   const prior = (await send({type:"get-status"})).state.lastSuccessAt;
-  await send({type:"force-full-inventory"});
+  // Repeated clicks right after an inventory must not start the same scan.
+  assert.equal((await send({type:"force-full-inventory"})).ok, false);
+  assert.equal(requests.filter(p => p.startsWith("/backend-api/conversation/")).length, 3);
+  // Age the local test status to exercise a deliberate later rescan without waiting a minute.
+  await evaluate("(async () => {const {syncStatus} = await chrome.storage.local.get('syncStatus'); await chrome.storage.local.set({syncStatus: {...syncStatus, finishedAt: Date.now() - 61_000}});})()");
+  assert.equal((await send({type:"force-full-inventory"})).ok, true);
   await until(async () => {
     const result = await send({type:"get-status"});
     return result.status.phase === "success" && result.state.lastSuccessAt > prior;
   }, "Manual rescan did not finish.");
   assert.equal(await evaluate("document.getElementById('stat-all').textContent"), "4");
   assert.equal(requests.filter(p => p.startsWith("/backend-api/conversation/")).length, 6);
+  assert.equal(pageLoads, 1, "Sync reloaded the existing ChatGPT page");
 
   await chrome.call("Browser.setDownloadBehavior", { behavior:"allow", downloadPath:downloads });
   await evaluate("document.getElementById('export-json').click(); document.getElementById('export-csv').click()");
@@ -234,6 +245,7 @@ try {
     }, "Chrome did not acknowledge the Mac sync command.", 45_000);
     console.log("Chrome ↔ Swift: metadata snapshot and manual command verified.");
   }
+  assert.equal(pageLoads, 1, "Native command reloaded the existing ChatGPT page");
   console.log("Chrome rescan and exports passed.");
   await chrome.close();
 

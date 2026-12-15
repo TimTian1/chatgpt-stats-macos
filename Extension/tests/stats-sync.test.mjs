@@ -121,6 +121,22 @@ test("paginates, backfills regular and archived history, and reruns without dupl
   assert.equal(db.messages.get("shared").createdAt, stamp - 8 * 86400000);
 });
 
+test("incremental sync verifies an empty archive without clearing previous history gaps", async () => {
+  const db = memoryDb(), scope = "a".repeat(64);
+  await db.setState(scope, {lastFullAt: stamp - 10_000, watermark: stamp - 10_000, lastMissing: 1,
+    lastCoverage: {normal: true, archived: "unverified", projects: "included"}});
+  const request = async (type, args) => {
+    if (type === "projects") return {items: [], cursor: null};
+    assert.equal(type, "list");
+    return {items: [], hasMore: false, total: 0, archiveEmpty: args.archived};
+  };
+  const inputs = {db, scope, request, now: () => stamp};
+  assert.equal((await runSlice(inputs)).coverage.archived, "empty");
+  assert.equal((await db.getState()).lastMissing, 1);
+  assert.equal((await runSlice({...inputs, force: true})).coverage.archived, "empty");
+  assert.equal((await db.getState()).lastMissing, 0);
+});
+
 test("resumes after an interrupted page, including undated and missing conversations", async () => {
   const db = memoryDb();
   const scope = "b".repeat(64);
@@ -154,7 +170,7 @@ test("resumes after an interrupted page, including undated and missing conversat
   assert.ok(Array.from(db.messages.values()).every(row => row.createdAt === null));
 });
 
-test("a missing conversation in overlapping pages is counted once per scan", async () => {
+test("a missing conversation in overlapping pages is counted once per scan and retried after its cooldown", async () => {
   const db = memoryDb();
   const scope = "c".repeat(64);
   const regular = Array.from({ length: 27 }, (_, i) => ({ id: "overlap-" + i, update_time: stamp - i * 1000 }));
@@ -178,8 +194,12 @@ test("a missing conversation in overlapping pages is counted once per scan", asy
   assert.equal(first.missing, 1);
   now += 60_000;
   const second = await runSlice(inputs);
-  assert.equal(checks, 2);
+  assert.equal(checks, 1, "a known 404 should not be retried during its six-hour cooldown");
   assert.equal(second.missing, 1);
+  now += 6 * 60 * 60_000;
+  const third = await runSlice(inputs);
+  assert.equal(checks, 2, "an expired 404 should be checked again");
+  assert.equal(third.missing, 1);
 });
 
 test("project catalogue and conversation cursors backfill project-only history once", async () => {
@@ -409,4 +429,159 @@ test("a 429 on the first recent detail preserves its listing and safe mode evide
   assert.equal((await runSlice(inputs)).complete, true);
   assert.equal(lists, 1);
   assert.equal(db.messages.get("message").mode, "Work");
+});
+
+test("a recent page paused for minutes catches up once before reporting completion", async () => {
+  const db = memoryDb(), scope = "5".repeat(64);
+  let clock = stamp;
+  let paused = true;
+  const lists = [], details = [];
+  const request = async (type, args) => {
+    if (type === "list") {
+      lists.push(args.offset);
+      const items = [{ id: "already-read", update_time: stamp }, { id: "waiting", update_time: stamp }];
+      if (!paused) items.unshift({ id: "new-during-pause", update_time: clock });
+      return { items, hasMore: false };
+    }
+    assert.equal(type, "detail");
+    details.push(args.id);
+    if (paused && args.id === "waiting") throw new SyncError("Wait", "RATE_LIMIT");
+    return { id: args.id, mapping: { n: node("user", "msg-" + args.id, null) } };
+  };
+  const input = { db, scope, request, recent: true, now: () => clock };
+  await assert.rejects(runSlice(input), error => error.code === "RATE_LIMIT");
+  clock += 5 * 60_000;
+  paused = false;
+  assert.equal((await runSlice(input)).complete, true);
+  assert.deepEqual(lists, [0, 0]);
+  assert.deepEqual(details, ["already-read", "waiting", "waiting", "new-during-pause"]);
+  assert.equal(db.messages.size, 3);
+  assert.equal((await db.getState()).lastRecentCompletedAt, clock);
+});
+
+for (const source of ["normal", "archived", "project"]) {
+  test(`${source} history retains the current list page across a detail 429`, async () => {
+    const db = memoryDb(), scope = "5".repeat(64);
+    const items = ["saved", "limited", "last"].map(id => ({ id, update_time: stamp }));
+    const listingCalls = [], detailCalls = [];
+    let blocked = true;
+    let clock = stamp + 1000;
+    const request = async (type, args) => {
+      if (type === "projects") return { items: source === "project" ? [{ id: "project-a" }] : [], cursor: null };
+      if (type === "list") {
+        const selected = (source === "normal" && !args.archived) || (source === "archived" && args.archived);
+        if (!selected) return { items: [], hasMore: false, total: 0 };
+        listingCalls.push([args.archived, args.offset]);
+        return { items, hasMore: false, total: items.length, archiveConfirmed: args.archived };
+      }
+      if (type === "projectList") {
+        listingCalls.push([args.id, args.cursor]);
+        return args.cursor === null ? { items, cursor: "project-tail", total: items.length } :
+          { items: [], cursor: null, total: items.length };
+      }
+      assert.equal(type, "detail");
+      detailCalls.push(args.id);
+      if (args.id === "limited" && blocked) throw new SyncError("Retry later", "RATE_LIMIT", 120_000);
+      return { id: args.id, mapping: { q: node("user", "message-" + args.id, null) } };
+    };
+    const input = { db, scope, request, now: () => clock };
+    await assert.rejects(runSlice(input), error => error.code === "RATE_LIMIT");
+    const paused = (await db.getState()).checkpoint;
+    assert.deepEqual(paused.pageDone.map(row => row.id), ["saved"]);
+    assert.deepEqual(paused.pendingPage.items.map(row => row.id), items.map(row => row.id));
+    if (source === "project") assert.equal(paused.pendingPage.cursor, "project-tail");
+    if (source === "archived") assert.equal(paused.pendingPage.archiveConfirmed, true);
+    blocked = false;
+    clock += 120_000;
+    const result = await runSlice(input);
+    assert.equal(result.complete, true);
+    assert.deepEqual(detailCalls, ["saved", "limited", "limited", "last"]);
+    assert.deepEqual(listingCalls, source === "project" ? [["project-a", null], ["project-a", "project-tail"]] :
+      [[source === "archived", 0]]);
+    assert.equal(db.messages.size, 3);
+    if (source === "archived") assert.equal(result.coverage.archived, "included");
+    if (source === "project") assert.equal(result.coverage.projects, "included");
+  });
+}
+
+for (const source of ["normal", "project"]) {
+  test(`repeated force resumes an interrupted ${source} rescan without resetting its start or page`, async () => {
+    const db = memoryDb(), scope = "6".repeat(64);
+    const items = ["saved", "second", "third"].map(id => ({ id, update_time: stamp }));
+    let clock = stamp + 1000;
+    let phase = 0;
+    let listings = 0;
+    let catalogues = 0;
+    const details = [];
+    const request = async (type, args) => {
+      if (type === "projects") {
+        catalogues++;
+        return { items: source === "project" ? [{ id: "project-a" }] : [], cursor: null };
+      }
+      if (type === "list") {
+        if (source === "normal" && !args.archived) {
+          listings++;
+          return { items, hasMore: false, total: items.length };
+        }
+        return { items: [], hasMore: false, total: 0 };
+      }
+      if (type === "projectList") {
+        listings++;
+        return { items, cursor: null, total: items.length };
+      }
+      assert.equal(type, "detail");
+      details.push(args.id);
+      if ((phase === 0 && args.id === "second") || (phase === 1 && args.id === "third")) {
+        throw new SyncError("Retry later", "RATE_LIMIT", 120_000);
+      }
+      return { id: args.id, mapping: { q: node("user", "message-" + args.id, null) } };
+    };
+    const input = { db, scope, request, force: true, now: () => clock };
+    await assert.rejects(runSlice(input), error => error.code === "RATE_LIMIT");
+    const original = (await db.getState()).checkpoint;
+    assert.equal(original.kind, "rescan");
+    assert.deepEqual(original.pageDone.map(row => row.id), ["saved"]);
+    phase = 1;
+    clock += 120_000;
+    await assert.rejects(runSlice(input), error => error.code === "RATE_LIMIT");
+    const resumed = (await db.getState()).checkpoint;
+    assert.equal(resumed.startedAt, original.startedAt);
+    assert.deepEqual(resumed.pageDone.map(row => row.id), ["saved", "second"]);
+    assert.deepEqual(resumed.pendingPage, original.pendingPage);
+    phase = 2;
+    clock += 120_000;
+    assert.equal((await runSlice(input)).complete, true);
+    assert.equal(listings, 1);
+    assert.equal(catalogues, 1);
+    assert.deepEqual(details, ["saved", "second", "second", "third", "third"]);
+    assert.equal((await db.getState()).watermark, original.startedAt);
+    assert.equal(db.messages.size, 3);
+  });
+}
+
+test("missing undated details remain reported and do not repeat within the six-hour cooldown", async () => {
+  const db = memoryDb(), scope = "7".repeat(64);
+  let clock = stamp;
+  let missingCalls = 0;
+  const request = async (type, args) => {
+    if (type === "projects") return { items: [], cursor: null };
+    if (type === "list") return { items: args.archived ? [] : [{ id: "missing-undated", update_time: null }], hasMore: false };
+    assert.equal(type, "detail");
+    missingCalls++;
+    throw new SyncError("Unavailable", "NOT_FOUND");
+  };
+  const input = { db, scope, request, now: () => clock };
+  assert.equal((await runSlice(input)).missing, 1);
+  clock += 60_000;
+  const recent = await runSlice({ ...input, recent: true });
+  assert.equal(recent.complete, true);
+  assert.equal(recent.missing, 1);
+  assert.equal(missingCalls, 1);
+  const nextScan = await runSlice(input);
+  assert.equal(nextScan.complete, true);
+  assert.equal(nextScan.missing, 1);
+  assert.equal(missingCalls, 1);
+  clock += 6 * 60 * 60_000;
+  assert.equal((await runSlice(input)).missing, 1);
+  assert.equal(missingCalls, 2);
 });
