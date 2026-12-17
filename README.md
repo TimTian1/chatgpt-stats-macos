@@ -1,5 +1,7 @@
 # ChatGPT 消息统计 · macOS
 
+**作者 [TimTian](https://github.com/TimTian1)** · © 2026 TimTian · [MIT 许可](LICENSE) · [下载安装包](https://github.com/TimTian1/chatgpt-stats-downloads/releases/latest)
+
 一个 SwiftUI 菜单栏应用。点击菜单栏图标即可看今天、昨天、近 7 天、近 30 天、累计、趋势和同步状态。主窗口提供每日柱状图、按日明细、Chat / Work / Unknown 分类、模型分布和 CSV / JSON 导出。支持 macOS 13 或更新版本。
 
 下方截图使用测试数据。
@@ -10,7 +12,7 @@
 
 ## 安装
 
-1. 从 GitHub Releases 下载 `ChatGPT-Stats-macOS.dmg`，把 **ChatGPT Stats** 拖到「应用程序」并打开。图标会出现在 macOS 菜单栏。
+1. 从[公开下载页](https://github.com/TimTian1/chatgpt-stats-downloads/releases/latest)下载 Mac 版 DMG，把 **ChatGPT Stats** 拖到「应用程序」并打开。图标会出现在 macOS 菜单栏。
 2. 在菜单栏面板点齿轮或「连接浏览器」。点击「Chrome 扩展设置」，在 Chrome 开启开发者模式。点击「在 Finder 中显示」找到 **Chrome Companion**，用「加载已解压的扩展程序」选择这个文件夹。
 3. 在同一 Chrome 个人资料中打开或刷新 chatgpt.com，使用桌面客户端同一账号和工作区登录，并保留该标签页。回到菜单栏点「同步」。Chrome 通常在一分钟内接到请求，历史较多时分批回填。首次扫描期间，应用会标明当前数字仅涵盖已同步内容。
 4. 日常仍可用 macOS ChatGPT 客户端。Chrome 配套扩展默认每 10 分钟更新，菜单栏和主窗口读取本地统计。登录后启动菜单栏是可选设置。
@@ -32,6 +34,6 @@
 ## 源码与验证
 
 - `Native/Sources` 是 macOS 应用、导出和原生通信接收端。
-- `Extension` 是 Chrome 配套扩展，基于 [ChatGPT Local Sync](https://github.com/XReyRobert/chatgpt-conversations-sync-chrome-extension) 的浏览器会话和分页同步设计，保留其 MIT 许可证。
+- `Extension` 是 Chrome 配套扩展，上游实现及许可见[第三方声明](THIRD_PARTY_NOTICES.md)。
 - `Scripts/build.sh` 构建、签名并检查应用。使用 macOS Command Line Tools。生产目标为 arm64 与 x86_64。
 - `Scripts/test.sh` 运行扩展逻辑、Mac 原生通信、Chrome 与 Swift 联调和导出测试。测试使用隔离的 Chrome 个人资料和模拟数据，不依赖真实账号。真实账号的首次回填与来自桌面应用的新增消息需在安装并登录后确认。

@@ -7,6 +7,7 @@
   <key>CFBundleExecutable</key><string>ChatGPTStats</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleName</key><string>ChatGPT Stats</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © 2026 TimTian</string>
   <key>CFBundleIdentifier</key><string>com.timtian1.chatgptstats</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>

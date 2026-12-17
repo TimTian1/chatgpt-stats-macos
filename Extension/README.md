@@ -2,6 +2,8 @@
 
 # ChatGPT 消息统计
 
+**作者 [TimTian](https://github.com/TimTian1)** · © 2026 TimTian · [MIT 许可](LICENSE)
+
 Chrome 扩展，在本机统计当前 ChatGPT 账号和工作区网页可读取的历史消息。Mac 桌面端发送的普通 Chat 随账号历史同步到网页后，会被下次扫描纳入统计。日常继续用桌面客户端发消息即可。
 
 ## 安装
@@ -34,4 +36,4 @@ Chrome 读取解压后的目录，请保留该目录。已同步的统计保存�
 - 本地保存消息 ID、对话 ID、创建时间、模式、模型和同步进度，以及用于隔离账号工作区的本地散列。聊天标题、正文、附件及原始对话回包不落盘。CSV 和 JSON 导出由 Chrome 保存到本地，含有对话和消息标识，请按需要保管。
 - 分页会限速，收到限流响应后等待到重试时间。遇到登录或验证要求，界面会显示原因。
 
-基于 [ChatGPT Local Sync](https://github.com/XReyRobert/chatgpt-conversations-sync-chrome-extension) 的浏览器会话和分页同步设计改写，保留原 MIT 授权。上游版本为 `c8ebf01afef7afd8dc85b3a001e28a40b505d4b3`。扩展运行无需安装依赖或本地后台程序。
+上游版本及许可详见[第三方声明](../THIRD_PARTY_NOTICES.md)。扩展运行无需安装依赖或本地后台程序。
